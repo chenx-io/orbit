@@ -68,6 +68,12 @@ export interface MessageListProps {
   steps: string[];
   /** Changes persisted in this turn (the Agent mode write replay) */
   applied: AiProposal[];
+  /** Ids of applied changes already reverted */
+  reverted: string[];
+  /** Revert a single applied change */
+  onRevertProposal: (proposalId: string) => void;
+  /** Revert every change applied in one turn */
+  onRevertTurn: (turnId: string) => void;
   /** Authorization decisions on tool cards (only execution-type tools use them) */
   onDecide: (callId: string, allow: boolean) => void;
 }
@@ -80,9 +86,12 @@ export function MessageList({
   toolCards,
   steps,
   applied,
+  reverted,
+  onRevertProposal,
+  onRevertTurn,
   onDecide,
 }: MessageListProps) {
-  const { t } = useT();
+  const { t, format } = useT();
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
 
@@ -192,8 +201,33 @@ export function MessageList({
           />
         ))}
 
+        {/* "Revert this turn": only after the turn has settled (reverting mid-turn would race the still-running writes) */}
+        {(() => {
+          if (streaming) return null;
+          const pending = applied.filter((p) => !reverted.includes(p.id));
+          const turnId = pending[0]?.turnId;
+          if (!turnId) return null;
+          const count = pending.filter((p) => p.turnId === turnId).length;
+          return (
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => onRevertTurn(turnId)}
+                className="cursor-pointer rounded border border-border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive"
+              >
+                {format("ai.proposal.revertTurn", count)}
+              </button>
+            </div>
+          );
+        })()}
+
         {applied.map((p) => (
-          <ProposalCard key={p.id} proposal={p} />
+          <ProposalCard
+            key={p.id}
+            proposal={p}
+            reverted={reverted.includes(p.id)}
+            onRevert={() => onRevertProposal(p.id)}
+          />
         ))}
 
         {streaming && !streamText && (

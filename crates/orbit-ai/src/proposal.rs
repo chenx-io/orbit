@@ -80,6 +80,13 @@ pub enum ProposalAction {
     },
     /// Create a CSV dataset.
     CreateDataSet,
+    /// Create an environment.
+    CreateEnvironment,
+    /// Update an existing environment.
+    UpdateEnvironment {
+        /// Target environment id.
+        environment_id: String,
+    },
     /// Update an existing CSV dataset.
     UpdateDataSet {
         /// Target dataset id.

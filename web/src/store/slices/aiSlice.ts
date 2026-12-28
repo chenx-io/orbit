@@ -40,6 +40,8 @@ import {
   aiCredentialSave,
   aiListModels as bridgeListModels,
   aiReadDefinitionFile,
+  aiRevertProposal as aiRevertProposalApi,
+  aiRevertTurn as aiRevertTurnApi,
   aiSessionDelete,
   aiSessionList,
   aiSessionLoad,
@@ -149,6 +151,12 @@ export interface AiSlice {
   aiSteps: string[];
   /** Changes persisted in this turn/session (the write-operation replay in Agent mode, view only) */
   aiAppliedProposals: AiProposal[];
+  /** Ids of applied changes the user has reverted (the card stays visible, marked reverted) */
+  aiRevertedProposals: string[];
+  /** Undo one applied change (per-card revert) */
+  aiRevertProposal: (proposalId: string) => Promise<void>;
+  /** Undo every change applied during one turn (newest first) */
+  aiRevertTurn: (turnId: string) => Promise<void>;
   /** Most recently produced plan (Plan mode; the one persisted in the session is authoritative) */
   aiPlan: AiPlanArtifact | null;
   aiError: string | null;
@@ -282,6 +290,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
         aiToolCards: [],
         aiSteps: [],
         aiAppliedProposals: [],
+        aiRevertedProposals: [],
         aiPlan: session.plan ?? null,
         aiStreamText: "",
         aiStreamReasoning: "",
@@ -305,6 +314,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
       aiToolCards: [],
       aiSteps: [],
       aiAppliedProposals: [],
+      aiRevertedProposals: [],
       aiPlan: null,
       aiError: null,
       aiUsage: null,
@@ -372,6 +382,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
   aiToolCards: [],
   aiSteps: [],
   aiAppliedProposals: [],
+  aiRevertedProposals: [],
   aiPlan: null,
   aiError: null,
   aiUsage: null,
@@ -471,6 +482,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
       aiToolCards: [],
       aiSteps: [],
       aiAppliedProposals: [],
+      aiRevertedProposals: [],
     });
     try {
       // Push frontend drafts to the backend first: the AI reads the backend's authoritative snapshot
@@ -541,6 +553,41 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
       }
     } catch (e) {
       set({ aiError: toMessage(e) });
+    }
+  },
+
+  aiRevertProposal: async (proposalId) => {
+    try {
+      await aiRevertProposalApi(proposalId);
+      set({
+        aiRevertedProposals: [
+          ...new Set([...get().aiRevertedProposals, proposalId]),
+        ],
+      });
+      // Rust restored the previous data: refill the snapshot so the UI reflects the undo everywhere
+      await getPersistenceService()?.reloadFromBackend();
+    } catch (e) {
+      set({ aiError: toMessage(e) });
+    }
+  },
+
+  aiRevertTurn: async (turnId) => {
+    try {
+      await aiRevertTurnApi(turnId);
+      const ids = get()
+        .aiAppliedProposals.filter((p) => (p.turnId ?? "") === turnId)
+        .map((p) => p.id);
+      set({
+        aiRevertedProposals: [
+          ...new Set([...get().aiRevertedProposals, ...ids]),
+        ],
+      });
+      await getPersistenceService()?.reloadFromBackend();
+    } catch (e) {
+      // Partial reverts are possible (newest-first; a blocked item stops only itself): reload so the UI matches the
+      // backend, and surface the error naming the changes that are still applied.
+      set({ aiError: toMessage(e) });
+      await getPersistenceService()?.reloadFromBackend();
     }
   },
 
@@ -625,7 +672,11 @@ function handleEvents(
         // Agent-mode writes are already persisted; here we only render the "change replay" (before/after diff)
         if (isViewedTurn(get(), ev.turnId)) {
           set({
-            aiAppliedProposals: [...get().aiAppliedProposals, ev.proposal],
+            // Remember the turn so the whole batch of changes can be reverted together
+            aiAppliedProposals: [
+              ...get().aiAppliedProposals,
+              { ...ev.proposal, turnId: ev.turnId },
+            ],
           });
         }
         break;

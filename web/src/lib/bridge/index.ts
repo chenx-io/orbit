@@ -147,6 +147,8 @@ export {
   aiDrainEvents,
   aiListModels,
   aiReadDefinitionFile,
+  aiRevertProposal,
+  aiRevertTurn,
   aiSessionDelete,
   aiSessionList,
   aiSessionLoad,

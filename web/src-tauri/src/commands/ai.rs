@@ -26,7 +26,7 @@ use tauri::State;
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::ai_host::TauriToolHost;
+use crate::commands::ai_host::{self, TauriToolHost};
 use crate::state::AppState;
 
 /// AI runtime state (hangs off `AppState`, cloneable into background tasks).
@@ -46,6 +46,9 @@ pub struct AiState {
     turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     /// Tools awaiting authorization: call_id -> (owning turn, decision channel).
     approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    /// Applied AI writes that can still be undone, in application order (proposal id -> inverse op).
+    /// In-process only: it lives exactly as long as the change cards in the current run.
+    applied: ai_host::AppliedWrites,
 }
 
 /// One in-flight turn.
@@ -72,6 +75,7 @@ impl AiState {
             bus: EventBus::with_capacity(8192),
             turns: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -650,6 +654,8 @@ pub async fn ai_start_turn(
         sessions: state.ai.sessions.clone(),
         session_id: session.id.clone(),
         cancel: cancel.clone(),
+        turn_id: turn_id.clone(),
+        applied: state.ai.applied.clone(),
     });
 
     let agent_req = orbit_ai::AgentRunRequest {
@@ -765,6 +771,104 @@ pub async fn ai_approve_tool(
         Approval::deny(note.unwrap_or_else(|| "the user rejected this operation".into()))
     };
     Ok(pending.tx.send(approval).is_ok())
+}
+
+/// Undo one applied AI write (the revert button on a proposal card).
+///
+/// The undo record lives in process for the current run only - the change cards do too - so after an app restart the
+/// error says so plainly instead of pretending the change is still revertible.
+#[tauri::command]
+pub async fn ai_revert_proposal(
+    state: State<'_, AppState>,
+    proposal_id: String,
+) -> Result<(), String> {
+    let entry = {
+        let applied = state
+            .ai
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        applied
+            .iter()
+            .find(|e| e.proposal_id == proposal_id)
+            .cloned()
+    };
+    let Some(entry) = entry else {
+        return Err(
+            "this change can no longer be reverted (it was already reverted, or the app was restarted)".into(),
+        );
+    };
+    ai_host::revert_applied(&state.data, &entry.workspace_id, &entry.undo).await?;
+    state
+        .ai
+        .applied
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|e| e.proposal_id != proposal_id);
+    state.ai.bus.push(orbit_ai::AiEvent::DataChanged {
+        scope: entry.scope.to_string(),
+    });
+    Ok(())
+}
+
+/// Undo every change applied during one turn, newest first.
+///
+/// Reverting in reverse order matters: later writes may depend on earlier ones (a request created in a collection
+/// created in the same turn), so the dependent objects have to go first.
+#[tauri::command]
+pub async fn ai_revert_turn(state: State<'_, AppState>, turn_id: String) -> Result<(), String> {
+    // Take this turn's records out of the registry so a concurrent revert cannot pick them up twice.
+    let mut entries: Vec<ai_host::AppliedWrite> = {
+        let mut applied = state
+            .ai
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut taken = Vec::new();
+        let mut keep = Vec::new();
+        for entry in applied.drain(..) {
+            if entry.turn_id == turn_id {
+                taken.push(entry);
+            } else {
+                keep.push(entry);
+            }
+        }
+        *applied = keep;
+        taken
+    };
+    entries.reverse();
+    let mut failures: Vec<String> = Vec::new();
+    let mut failed: Vec<ai_host::AppliedWrite> = Vec::new();
+    for entry in entries {
+        match ai_host::revert_applied(&state.data, &entry.workspace_id, &entry.undo).await {
+            Ok(()) => {
+                state.ai.bus.push(orbit_ai::AiEvent::DataChanged {
+                    scope: entry.scope.to_string(),
+                });
+            }
+            Err(e) => {
+                failures.push(format!("{}: {e}", entry.title));
+                failed.push(entry);
+            }
+        }
+    }
+    if !failed.is_empty() {
+        // Keep what could not be undone so the user can fix the cause and retry.
+        state
+            .ai
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(failed);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not revert every change: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 /// Drain and clear the AI event buffer (frontend polling).

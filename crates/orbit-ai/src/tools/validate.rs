@@ -6,7 +6,8 @@
 
 use orbit_config::{ActionTemplate, RequestAction};
 use orbit_data::model::{
-    ApiRequest, Collection, HttpRequest, Scenario, ScenarioDataSet, ScenarioFolder, TestSuite,
+    ApiRequest, Collection, Environment, HttpRequest, Scenario, ScenarioDataSet, ScenarioFolder,
+    TestSuite,
 };
 use serde_json::{json, Value};
 
@@ -780,14 +781,14 @@ fn infer_body_mode(obj: &mut serde_json::Map<String, Value>) {
 /// kept consistent with the prompt's "syntax reference" and the anti-drift test.
 fn request_shape_hint() -> String {
     format!(
-        "An HTTP request needs at least method and url; \
+        "An HTTP request needs at least method and url; protocol is always http (the assistant only supports HTTP requests); \
          each headers/queryParams/pathParams/formParams item needs at least key and value (the internal id is auto-filled); \
-         websocket/grpc/tcp/udp/sse/graphql need protocol and url; \
          bodyMode can only be none/json/xml/form-data/x-www-form-urlencoded/raw/binary; \
          an assertion's type can only be status / body_contains / duration_lt / jsonpath / jmespath / regex / \
          size_lt / xpath / jsonschema / header / css_selector / db / redis; \
          an assertion's comparator can only be {}",
-        crate::syntax::COMPARATOR_NAMES.join(" / ")    )
+        crate::syntax::COMPARATOR_NAMES.join(" / ")
+    )
 }
 
 /// Normalize and validate a request definition (no external environment: script library references are explicitly rejected).
@@ -808,7 +809,18 @@ pub fn normalize_request_with_env(value: &Value, env: &ActionEnv) -> AiResult<Ap
         .get("protocol")
         .and_then(|v| v.as_str())
         .unwrap_or("http")
+        .to_ascii_lowercase()
         .to_string();
+    // Contract: the assistant only creates, edits and runs HTTP requests. Non-HTTP protocols exist in the desktop app but
+    // are not open to the AI: accepting them here produced requests the host could never execute ("created but unverified"),
+    // so they are rejected up front with an actionable message.
+    if protocol != "http" {
+        return Err(AiError::Invalid(format!(
+            "protocol `{protocol}` is not available to the AI assistant: only http requests can be created, edited or run. \
+             Do not create this request; tell the user to debug `{protocol}` manually in the interface module."
+        )));
+    }
+    obj.insert("protocol".into(), json!("http"));
 
     obj.entry("id")
         .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
@@ -955,6 +967,63 @@ pub fn normalize_collection(value: &Value, workspace_id: &str) -> AiResult<Colle
     }
     serde_json::from_value(Value::Object(obj))
         .map_err(|e| AiError::Invalid(format!("collection is invalid: {e}")))
+}
+
+/// Normalize and validate an environment definition.
+///
+/// `variables` / `secrets` must be `name -> string` maps. Names that `{{name}}` interpolation could never reference
+/// (empty, containing whitespace or braces) are rejected, and non-string values are rejected with a hint to quote them
+/// rather than being silently stringified. A `null` map is treated as absent (the entity defaults to empty).
+pub fn normalize_environment(value: &Value, workspace_id: &str) -> AiResult<Environment> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AiError::Invalid("environment must be a JSON object".into()))?;
+    obj.entry("id")
+        .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
+    obj.insert("workspaceId".into(), json!(workspace_id));
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return Err(AiError::Invalid("environment needs a name".into()));
+    }
+    obj.insert("name".into(), json!(name));
+    for field in ["variables", "secrets"] {
+        let Some(raw) = obj.get(field).cloned() else {
+            continue;
+        };
+        if raw.is_null() {
+            obj.remove(field);
+            continue;
+        }
+        let map = raw.as_object().ok_or_else(|| {
+            AiError::Invalid(format!(
+                "{field} must be an object of name -> string, e.g. {{\"baseUrl\":\"https://example.com\"}}"
+            ))
+        })?;
+        for (key, v) in map {
+            if key.trim().is_empty()
+                || key.contains('{')
+                || key.contains('}')
+                || key.chars().any(char::is_whitespace)
+            {
+                return Err(AiError::Invalid(format!(
+                    "`{key}` is not a usable {field} name: it must be non-empty and contain no spaces, `{{` or `}}` (otherwise `{{{{name}}}}` can never reference it)"
+                )));
+            }
+            if !v.is_string() {
+                return Err(AiError::Invalid(format!(
+                    "{field}.{key} must be a string (quote numbers/booleans, e.g. \"8080\")"
+                )));
+            }
+        }
+    }
+    serde_json::from_value(Value::Object(obj))
+        .map_err(|e| AiError::Invalid(format!("environment is invalid: {e}")))
 }
 
 /// Normalize and validate a scenario.
@@ -1162,30 +1231,92 @@ mod tests {
     }
 
     #[test]
-    fn protocol_mismatch_is_reported() {
-        // grpc is declared but the http required field (method) is given, untagged matches Http first
-        let err = normalize_request(&json!({
-            "protocol":"grpc",
-            "method":"GET",
-            "url":"http://x",
-        }))
-        .unwrap_err();
-        match err {
-            AiError::Invalid(msg) => assert!(msg.contains("protocol"), "{msg}"),
-            other => panic!("unexpected {other}"),
+    fn non_http_protocols_are_rejected_for_the_assistant() {
+        // The assistant's contract is HTTP-only: WebSocket/gRPC/TCP/UDP/SSE/GraphQL exist in the app but are not open to it.
+        for proto in [
+            "grpc",
+            "websocket",
+            "tcp",
+            "udp",
+            "sse",
+            "graphql",
+            "WebSocket",
+        ] {
+            let err = normalize_request(&json!({
+                "protocol": proto,
+                "name": "demo",
+                "url": "http://localhost:8080",
+                "method": "GET",
+                "service": "greeter.Greeter",
+            }))
+            .unwrap_err();
+            let msg = err.user_message();
+            assert!(
+                msg.contains("only http requests"),
+                "rejection of `{proto}` must explain the HTTP-only limit: {msg}"
+            );
+            assert!(
+                msg.to_ascii_lowercase()
+                    .contains(&proto.to_ascii_lowercase()),
+                "message should name `{proto}`: {msg}"
+            );
         }
     }
 
     #[test]
-    fn grpc_request_parses_when_shaped_correctly() {
+    fn explicit_http_protocol_is_accepted_and_normalized() {
         let req = normalize_request(&json!({
-            "protocol":"grpc",
-            "name":"SayHello",
-            "url":"http://localhost:50051",
-            "service":"greeter.Greeter",
+            "protocol": "HTTP",
+            "method": "GET",
+            "url": "https://api.x.com/ping",
         }))
         .unwrap();
-        assert_eq!(req.protocol(), "grpc");
+        assert_eq!(req.protocol(), "http");
+    }
+
+    #[test]
+    fn environment_normalization_validates_names_and_string_values() {
+        let env = normalize_environment(
+            &json!({
+                "name": "staging",
+                "variables": {"baseUrl": "https://staging.example.com", "port": "8080"},
+                "secrets": {"token": "s3cret"},
+            }),
+            "ws1",
+        )
+        .unwrap();
+        assert_eq!(env.name, "staging");
+        assert_eq!(env.workspace_id, "ws1");
+        assert_eq!(
+            env.variables.get("baseUrl").map(String::as_str),
+            Some("https://staging.example.com")
+        );
+        assert_eq!(env.secrets.len(), 1);
+
+        // a null map means "none" (not an error): the entity defaults to empty
+        let empty =
+            normalize_environment(&json!({"name": "dev", "variables": null}), "ws1").unwrap();
+        assert!(empty.variables.is_empty());
+
+        // non-string values are rejected with a quoting hint instead of being silently coerced
+        let err =
+            normalize_environment(&json!({"name": "dev", "variables": {"port": 8080}}), "ws1")
+                .unwrap_err()
+                .user_message();
+        assert!(
+            err.contains("must be a string") && err.contains("8080"),
+            "{err}"
+        );
+
+        // names that {{name}} could never reference are rejected
+        let err = normalize_environment(
+            &json!({"name": "dev", "variables": {"bad name": "1"}}),
+            "ws1",
+        )
+        .unwrap_err()
+        .user_message();
+        assert!(err.contains("not a usable"), "{err}");
+        assert!(normalize_environment(&json!({"name": "  "}), "ws1").is_err());
     }
 
     #[test]

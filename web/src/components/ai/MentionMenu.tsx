@@ -2,7 +2,16 @@
 //
 // Popover/DropdownMenu are deliberately **not** used: focus must stay in the textarea,
 // and keyboard navigation (↑↓/Enter/Esc) is handled by the Composer's onKeyDown while this component only renders.
-import { Boxes, FileCode, FolderTree, ListChecks, Webhook } from "lucide-react";
+import {
+  Boxes,
+  FileCode,
+  FolderTree,
+  Globe,
+  Layers,
+  ListChecks,
+  Table2,
+  Webhook,
+} from "lucide-react";
 import type { AiReferenceKind } from "@/data/aiTypes";
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n";
@@ -13,6 +22,9 @@ const KIND_ICONS: Record<AiReferenceKind, typeof Boxes> = {
   collection: FolderTree,
   request: Webhook,
   scenario: ListChecks,
+  suite: Layers,
+  dataset: Table2,
+  environment: Globe,
   file: FileCode,
 };
 

@@ -18,8 +18,8 @@ use orbit_ai::tools::{ToolHost, ToolOutcome};
 use orbit_ai::{AiError, AiResult, EventBus};
 use orbit_config::{ActionTemplate, RequestAction};
 use orbit_data::model::{
-    ActionTemplateEntry, ApiRequest, Collection, CollectionItem, HttpRequest, Scenario,
-    ScenarioDataSet, ScenarioFolder, TestSuite, Workspace,
+    ActionTemplateEntry, ApiRequest, Collection, CollectionItem, Environment, HttpRequest,
+    Scenario, ScenarioDataSet, ScenarioFolder, ScenarioStep, TestSuite, Workspace,
 };
 use orbit_data::{DataService, FileStorage};
 use serde_json::{json, Value};
@@ -57,6 +57,8 @@ enum WriteOp {
     UpdateSuite(TestSuite),
     CreateDataSet(ScenarioDataSet),
     UpdateDataSet(ScenarioDataSet),
+    CreateEnvironment(Environment),
+    UpdateEnvironment(Environment),
 }
 
 struct Prepared {
@@ -67,6 +69,70 @@ struct Prepared {
     before: Option<Value>,
     after: Value,
     op: WriteOp,
+}
+
+/// Registry of applied AI writes that can still be undone, in application order.
+///
+/// The frontend's change cards live for the current run only, so an in-process registry is enough: it is paired with
+/// the proposal ids the cards carry. Survives only until the app exits (reverting after a restart is intentionally not offered).
+pub type AppliedWrites = Arc<std::sync::Mutex<Vec<AppliedWrite>>>;
+
+/// One applied AI write plus everything needed to undo it.
+#[derive(Clone)]
+pub struct AppliedWrite {
+    /// Proposal id (the handle the frontend sends back when the user hits "revert").
+    pub proposal_id: String,
+    /// Turn that produced the write, so "revert this turn" can walk its writes newest-first.
+    pub turn_id: String,
+    /// Data scope reported through `DataChanged`.
+    pub scope: &'static str,
+    /// Human-readable title, reused in revert error messages.
+    pub title: String,
+    /// Workspace the write landed in (guards such as "collection is empty" need it).
+    pub workspace_id: String,
+    /// The inverse operation.
+    pub undo: UndoOp,
+}
+
+/// Inverse of one persisted write.
+///
+/// Updates restore the proposal's `before` snapshot; creations are removed again. Removal carries emptiness guards so a
+/// revert can never orphan objects that were not part of the same change.
+#[derive(Clone)]
+pub enum UndoOp {
+    RemoveCollection {
+        id: String,
+    },
+    RemoveRequest {
+        id: String,
+        collection_id: Option<String>,
+    },
+    RestoreRequest(Box<ApiRequest>),
+    RemoveActionTemplate {
+        id: String,
+    },
+    RestoreActionTemplate {
+        template: Box<ActionTemplate>,
+    },
+    RemoveScenarioFolder {
+        id: String,
+    },
+    RemoveScenario {
+        id: String,
+    },
+    RestoreScenario(Box<Scenario>),
+    RemoveSuite {
+        id: String,
+    },
+    RestoreSuite(Box<TestSuite>),
+    RemoveDataSet {
+        id: String,
+    },
+    RestoreDataSet(Box<ScenarioDataSet>),
+    RemoveEnvironment {
+        id: String,
+    },
+    RestoreEnvironment(Box<Environment>),
 }
 
 /// Tauri host.
@@ -84,6 +150,10 @@ pub struct TauriToolHost {
     /// Cancellation token of the turn this host serves: long-running execution tools (HTTP request / scenario / suite /
     /// load test) watch it so pressing "stop" interrupts the real traffic instead of only stopping the UI.
     pub cancel: CancellationToken,
+    /// Turn this host belongs to (tagged onto applied writes for "revert this turn").
+    pub turn_id: String,
+    /// Applied writes that can still be undone.
+    pub applied: AppliedWrites,
 }
 
 impl TauriToolHost {
@@ -96,6 +166,36 @@ impl TauriToolHost {
             name: name.to_string(),
             message: msg.into(),
         }
+    }
+
+    /// Scenario steps must reference **HTTP** requests: the assistant cannot run other protocols, so a scenario carrying
+    /// a non-HTTP request step would be unverifiable here. Unknown ids are left alone (they may be created later).
+    fn ensure_http_only_steps(&self, steps: &[ScenarioStep]) -> Result<(), String> {
+        for step in steps {
+            match step {
+                ScenarioStep::Request(req) => {
+                    if let Some(rid) = req.request_id.as_deref() {
+                        if let Some(existing) = self.data.request(rid) {
+                            if !matches!(existing, ApiRequest::Http(_)) {
+                                return Err(format!(
+                                    "step `{}` references request {rid}, which uses protocol `{}`: the assistant can only build and run HTTP scenarios — drop that step or use an HTTP request",
+                                    req.base.name,
+                                    existing.protocol()
+                                ));
+                            }
+                        }
+                    }
+                }
+                ScenarioStep::Loop(s) => self.ensure_http_only_steps(&s.children)?,
+                ScenarioStep::Condition(s) => {
+                    self.ensure_http_only_steps(&s.children)?;
+                    self.ensure_http_only_steps(&s.else_children)?;
+                }
+                ScenarioStep::Group(s) => self.ensure_http_only_steps(&s.children)?,
+                ScenarioStep::Wait(_) | ScenarioStep::Setvar(_) => {}
+            }
+        }
+        Ok(())
     }
 
     fn notify_changed(&self, scope: &str) {
@@ -219,6 +319,8 @@ impl TauriToolHost {
                 "protocol": req.protocol(),
                 "method": method,
                 "url": url,
+                // Only HTTP is open to the assistant: non-HTTP requests are listed for reference but must not be edited or run.
+                "runnable": matches!(req, ApiRequest::Http(_)),
                 "collectionId": owner.map(|(c, _)| c.clone()),
                 "hasPrereqScript": req.prereq_script().is_some_and(|s| !s.trim().is_empty()),
                 "hasPostreqScript": req.postreq_script().is_some_and(|s| !s.trim().is_empty()),
@@ -351,9 +453,10 @@ impl TauriToolHost {
     }
 
     /// Read automation run-report summaries (`<app_data>/scenario_reports/*.json`).
-    fn reports_json(&self, limit: usize) -> Value {
+    /// Raw run-report objects from `<app_data>/scenario_reports/*.json` (used by list_reports summaries and get_report detail).
+    fn raw_reports(&self) -> Vec<Value> {
         let dir = self.app_data_dir.join("scenario_reports");
-        let mut rows: Vec<Value> = Vec::new();
+        let mut out = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -361,23 +464,45 @@ impl TauriToolHost {
                     continue;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        rows.push(json!({
-                            "targetName": v.get("targetName"),
-                            "status": v.get("status"),
-                            "startedAt": v.get("startedAt"),
-                            "durationMs": v.get("durationMs"),
-                            "totalPass": v.get("totalPass"),
-                            "totalFail": v.get("totalFail"),
-                            "runMode": v.get("runMode"),
-                        }));
+                    if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
+                        // Some older reports may lack an inline id: fall back to the file stem so it can still be addressed
+                        if v.get("id")
+                            .and_then(|s| s.as_str())
+                            .is_none_or(str::is_empty)
+                        {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                v["id"] = json!(stem);
+                            }
+                        }
+                        out.push(v);
                     }
                 }
             }
         }
-        rows.sort_by_key(|r| {
+        out.sort_by_key(|r| {
             std::cmp::Reverse(r.get("startedAt").and_then(|v| v.as_i64()).unwrap_or(0))
         });
+        out
+    }
+
+    fn reports_json(&self, limit: usize) -> Value {
+        let mut rows: Vec<Value> = self
+            .raw_reports()
+            .into_iter()
+            .map(|v| {
+                json!({
+                    "id": v.get("id"),
+                    "targetName": v.get("targetName"),
+                    "targetType": v.get("targetType"),
+                    "status": v.get("status"),
+                    "startedAt": v.get("startedAt"),
+                    "durationMs": v.get("durationMs"),
+                    "totalPass": v.get("totalPass"),
+                    "totalFail": v.get("totalFail"),
+                    "runMode": v.get("runMode"),
+                })
+            })
+            .collect();
         rows.truncate(limit.clamp(1, 50));
         json!({ "reports": rows })
     }
@@ -749,6 +874,8 @@ impl TauriToolHost {
                 }
                 let entity = vd::normalize_scenario(&scenario_value, &ws)
                     .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                self.ensure_http_only_steps(&entity.steps)
+                    .map_err(|m| Self::tool_err(name, m))?;
                 let count = entity.steps.len();
                 Prepared {
                     scope: "scenario",
@@ -786,6 +913,8 @@ impl TauriToolHost {
                 merged["id"] = json!(scenario_id);
                 let entity = vd::normalize_scenario(&merged, &ws)
                     .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                self.ensure_http_only_steps(&entity.steps)
+                    .map_err(|m| Self::tool_err(name, m))?;
                 Prepared {
                     scope: "scenario",
                     title: format!("Update scenario: {}", entity.name),
@@ -916,6 +1045,64 @@ impl TauriToolHost {
                     op: WriteOp::UpdateDataSet(entity),
                 }
             }
+            "create_environment" => {
+                // A missing variables/secrets key is passed as null and treated as "none" by the normalizer
+                let raw = json!({
+                    "name": vd::require_str(args, "name")?,
+                    "variables": args.get("variables").cloned().unwrap_or(Value::Null),
+                    "secrets": args.get("secrets").cloned().unwrap_or(Value::Null),
+                });
+                let entity = vd::normalize_environment(&raw, &ws)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                // Secret values never leave the host: both the proposal (UI) and the tool payload (model) see masks only
+                let after = redact_environment(&entity, None);
+                Prepared {
+                    scope: "environment",
+                    title: format!("Create environment: {}", entity.name),
+                    target: format!("Workspace {}", self.workspace_name()),
+                    action: ProposalAction::CreateEnvironment,
+                    before: None,
+                    after,
+                    op: WriteOp::CreateEnvironment(entity),
+                }
+            }
+            "update_environment" => {
+                let environment_id = vd::require_str(args, "environmentId")?;
+                let patch = args
+                    .get("patch")
+                    .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
+                let existing = self
+                    .data
+                    .environments_in(&ws)
+                    .into_iter()
+                    .find(|e| e.id == environment_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "environment {environment_id} does not exist: the id must come from list_environments"
+                            ),
+                        )
+                    })?;
+                let mut merged = serde_json::to_value(&existing)?;
+                vd::merge_patch(&mut merged, patch);
+                merged["id"] = json!(environment_id);
+                let entity = vd::normalize_environment(&merged, &ws)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                let before = redact_environment(&existing, None);
+                let after = redact_environment(&entity, Some(&existing));
+                Prepared {
+                    scope: "environment",
+                    title: format!("Update environment: {}", entity.name),
+                    target: format!("Environment {}", existing.name),
+                    action: ProposalAction::UpdateEnvironment {
+                        environment_id: environment_id.clone(),
+                    },
+                    before: Some(before),
+                    after,
+                    op: WriteOp::UpdateEnvironment(entity),
+                }
+            }
             _ => return Ok(None),
         };
         Ok(Some(prepared))
@@ -928,6 +1115,72 @@ impl TauriToolHost {
             .find(|w: &Workspace| w.id == self.workspace_id)
             .map(|w| w.name)
             .unwrap_or_else(|| self.workspace_id.clone())
+    }
+
+    /// Build the inverse of a prepared write, using the `before` snapshot it already carries.
+    ///
+    /// Called **before** persisting, so a snapshot that cannot be read fails the tool call instead of leaving a write
+    /// that can never be undone.
+    fn undo_for(prepared: &Prepared, live_environment: Option<Environment>) -> AiResult<UndoOp> {
+        fn restore<T: serde::de::DeserializeOwned>(prepared: &Prepared, what: &str) -> AiResult<T> {
+            let before = prepared.before.clone().ok_or_else(|| {
+                AiError::Invalid(format!(
+                    "{} has no before snapshot to restore",
+                    prepared.title
+                ))
+            })?;
+            serde_json::from_value(before).map_err(|e| {
+                AiError::Invalid(format!("cannot read the previous {what} snapshot: {e}"))
+            })
+        }
+        let undo = match &prepared.op {
+            WriteOp::CreateCollection(c) => UndoOp::RemoveCollection { id: c.id.clone() },
+            WriteOp::CreateRequest {
+                request,
+                collection_id,
+                ..
+            } => UndoOp::RemoveRequest {
+                id: request.id().to_string(),
+                collection_id: Some(collection_id.clone()),
+            },
+            WriteOp::UpdateRequest(_) => {
+                UndoOp::RestoreRequest(Box::new(restore(prepared, "request")?))
+            }
+            // On create there is no before; on update `before` is the previous ActionTemplate (re-wrapped for the workspace on restore)
+            WriteOp::SaveActionTemplate(entry) => {
+                if prepared.before.is_some() {
+                    UndoOp::RestoreActionTemplate {
+                        template: Box::new(restore(prepared, "script-library entry")?),
+                    }
+                } else {
+                    UndoOp::RemoveActionTemplate {
+                        id: entry.template.id.clone(),
+                    }
+                }
+            }
+            WriteOp::DeleteActionTemplate(_) => UndoOp::RestoreActionTemplate {
+                template: Box::new(restore(prepared, "script-library entry")?),
+            },
+            WriteOp::CreateScenarioFolder(f) => UndoOp::RemoveScenarioFolder { id: f.id.clone() },
+            WriteOp::CreateScenario(s) => UndoOp::RemoveScenario { id: s.id.clone() },
+            WriteOp::UpdateScenario(_) => {
+                UndoOp::RestoreScenario(Box::new(restore(prepared, "scenario")?))
+            }
+            WriteOp::CreateSuite(s) => UndoOp::RemoveSuite { id: s.id.clone() },
+            WriteOp::UpdateSuite(_) => UndoOp::RestoreSuite(Box::new(restore(prepared, "suite")?)),
+            WriteOp::CreateDataSet(d) => UndoOp::RemoveDataSet { id: d.id.clone() },
+            WriteOp::UpdateDataSet(_) => {
+                UndoOp::RestoreDataSet(Box::new(restore(prepared, "data set")?))
+            }
+            WriteOp::CreateEnvironment(e) => UndoOp::RemoveEnvironment { id: e.id.clone() },
+            // `prepared.before` is redacted (secret values masked), so the real previous entity is handed in by the caller
+            WriteOp::UpdateEnvironment(e) => {
+                UndoOp::RestoreEnvironment(Box::new(live_environment.ok_or_else(|| {
+                    AiError::Invalid(format!("environment {} no longer exists", e.id))
+                })?))
+            }
+        };
+        Ok(undo)
     }
 
     /// Persist.
@@ -994,6 +1247,11 @@ impl TauriToolHost {
             WriteOp::CreateDataSet(d) | WriteOp::UpdateDataSet(d) => self
                 .data
                 .upsert_scenario_data_set(d.clone())
+                .await
+                .map_err(db_err)?,
+            WriteOp::CreateEnvironment(e) | WriteOp::UpdateEnvironment(e) => self
+                .data
+                .upsert_environment(e.clone())
                 .await
                 .map_err(db_err)?,
         }
@@ -1373,6 +1631,405 @@ fn watch_cancel(
     })
 }
 
+/// Build the model-facing summary + structured payload of one run report, including a comparison with the previous
+/// run of the same target (same `targetId`, or same `targetName` when ids are absent).
+///
+/// `report_id` wins over `target_name`; with neither, the newest report is used. Failed steps are capped at 25 in the
+/// payload and 5 in the text — enough to diagnose, not enough to flood the context.
+pub fn compile_report_detail(
+    reports: &[Value],
+    report_id: Option<&str>,
+    target_name: Option<&str>,
+) -> Result<(String, Value), String> {
+    let str_of = |v: &Value, k: &str| -> String {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let num_of = |v: &Value, k: &str| -> i64 { v.get(k).and_then(|x| x.as_i64()).unwrap_or(0) };
+    if reports.is_empty() {
+        return Err(
+            "no run reports yet: run a scenario or suite first (run_scenario / run_suite)".into(),
+        );
+    }
+    let mut sorted: Vec<&Value> = reports.iter().collect();
+    sorted.sort_by_key(|r| std::cmp::Reverse(num_of(r, "startedAt")));
+    let chosen: &Value = if let Some(id) = report_id {
+        sorted
+            .iter()
+            .find(|r| str_of(r, "id") == id)
+            .copied()
+            .ok_or_else(|| {
+                format!("report {id} does not exist: use list_reports to get a real report id")
+            })?
+    } else if let Some(target) = target_name {
+        let needle = target.trim().to_lowercase();
+        sorted
+            .iter()
+            .find(|r| str_of(r, "targetName").to_lowercase() == needle)
+            .or_else(|| {
+                sorted
+                    .iter()
+                    .find(|r| str_of(r, "targetName").to_lowercase().contains(&needle))
+            })
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "no report found for target `{target}`: call list_reports to see the available targets"
+                )
+            })?
+    } else {
+        sorted[0]
+    };
+    let chosen_id = str_of(chosen, "id");
+    let same_target = |r: &Value| -> bool {
+        let same_id = !str_of(r, "targetId").is_empty()
+            && str_of(r, "targetId") == str_of(chosen, "targetId");
+        let same_name = !str_of(r, "targetName").is_empty()
+            && str_of(r, "targetName") == str_of(chosen, "targetName");
+        same_id || same_name
+    };
+    let previous: Option<&Value> = sorted
+        .iter()
+        .filter(|r| str_of(r, "id") != chosen_id)
+        .copied()
+        .find(|r| same_target(r));
+
+    let cases: Vec<&Value> = chosen
+        .get("cases")
+        .and_then(|c| c.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let failed_cases: Vec<Value> = cases
+        .iter()
+        .filter(|c| num_of(c, "fail") > 0 || !str_of(c, "error").is_empty())
+        .map(|c| {
+            let mut row = json!({
+                "scenarioName": c.get("scenarioName"),
+                "pass": c.get("pass"),
+                "fail": c.get("fail"),
+                "skip": c.get("skip"),
+                "durationMs": c.get("durationMs"),
+                "failedRows": c.get("failedRows"),
+            });
+            let error = str_of(c, "error");
+            if !error.is_empty() {
+                row["error"] = json!(error);
+            }
+            row
+        })
+        .collect();
+    let case_names: HashMap<String, String> = cases
+        .iter()
+        .map(|c| (str_of(c, "scenarioId"), str_of(c, "scenarioName")))
+        .collect();
+    let failed_steps_all: Vec<Value> = chosen
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|s| str_of(s, "status") == "fail")
+                .map(|s| {
+                    let mut row = json!({
+                        "scenarioName": case_names.get(&str_of(s, "caseId")).cloned().unwrap_or_default(),
+                        "stepName": str_of(s, "name"),
+                        "message": str_of(s, "message"),
+                        "durationMs": num_of(s, "durationMs"),
+                    });
+                    if let Some(it) = s.get("iteration") {
+                        row["iteration"] = it.clone();
+                    }
+                    if let Some(ri) = s.get("rowIndex") {
+                        row["rowIndex"] = ri.clone();
+                    }
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed_step_count = failed_steps_all.len();
+    let failed_steps: Vec<Value> = failed_steps_all.into_iter().take(25).collect();
+
+    let report = json!({
+        "id": chosen_id,
+        "targetName": chosen.get("targetName"),
+        "targetType": chosen.get("targetType"),
+        "runMode": chosen.get("runMode"),
+        "status": chosen.get("status"),
+        "startedAt": chosen.get("startedAt"),
+        "durationMs": chosen.get("durationMs"),
+        "envName": chosen.get("envName"),
+        "totalPass": chosen.get("totalPass"),
+        "totalFail": chosen.get("totalFail"),
+        "totalSkip": chosen.get("totalSkip"),
+        "failedCases": failed_cases,
+        "failedSteps": failed_steps,
+        "failedStepCount": failed_step_count,
+    });
+    let mut payload = json!({ "report": report });
+    let cur_status = str_of(chosen, "status");
+    let mut text = format!(
+        "Report {} — {} ({}): status {cur_status}, {} passed / {} failed / {} skipped in {}ms",
+        chosen_id,
+        str_of(chosen, "targetName"),
+        str_of(chosen, "targetType"),
+        num_of(chosen, "totalPass"),
+        num_of(chosen, "totalFail"),
+        num_of(chosen, "totalSkip"),
+        num_of(chosen, "durationMs"),
+    );
+    let env = str_of(chosen, "envName");
+    if !env.is_empty() {
+        text.push_str(&format!(" (env {env})"));
+    }
+    if let Some(prev) = previous {
+        let fail_delta = num_of(chosen, "totalFail") - num_of(prev, "totalFail");
+        let pass_delta = num_of(chosen, "totalPass") - num_of(prev, "totalPass");
+        let dur_delta = num_of(chosen, "durationMs") - num_of(prev, "durationMs");
+        let prev_status = str_of(prev, "status");
+        payload["previous"] = json!({
+            "id": prev.get("id"),
+            "startedAt": prev.get("startedAt"),
+            "status": prev.get("status"),
+            "totalPass": prev.get("totalPass"),
+            "totalFail": prev.get("totalFail"),
+            "totalSkip": prev.get("totalSkip"),
+            "durationMs": prev.get("durationMs"),
+        });
+        payload["comparison"] = json!({
+            "failDelta": fail_delta,
+            "passDelta": pass_delta,
+            "durationDeltaMs": dur_delta,
+            "status": format!("{prev_status} -> {cur_status}"),
+        });
+        text.push_str(&format!(
+            ". Compared with the previous run {}: status {prev_status} -> {cur_status}, failed {} -> {} ({fail_delta:+}), passed {} -> {} ({pass_delta:+}), duration {dur_delta:+}ms",
+            str_of(prev, "id"),
+            num_of(prev, "totalFail"),
+            num_of(chosen, "totalFail"),
+            num_of(prev, "totalPass"),
+            num_of(chosen, "totalPass"),
+        ));
+    } else {
+        text.push_str(". No earlier run of the same target to compare with.");
+    }
+    if failed_cases.is_empty() {
+        if cur_status != "error" {
+            text.push_str(". No failed scenarios.");
+        }
+    } else {
+        let parts: Vec<String> = failed_cases
+            .iter()
+            .map(|c| {
+                let mut s = format!(
+                    "{} ({} failed",
+                    str_of(c, "scenarioName"),
+                    num_of(c, "fail")
+                );
+                if let Some(rows) = c
+                    .get("failedRows")
+                    .and_then(|r| r.as_array())
+                    .filter(|a| !a.is_empty())
+                {
+                    let joined: Vec<String> = rows.iter().map(|v| v.to_string()).collect();
+                    s.push_str(&format!(", rows {}", joined.join(",")));
+                }
+                s.push(')');
+                let err = str_of(c, "error");
+                if !err.is_empty() {
+                    s.push_str(&format!(": {err}"));
+                }
+                s
+            })
+            .collect();
+        text.push_str(&format!(". Failed scenarios: {}", parts.join("; ")));
+    }
+    if failed_step_count > 0 {
+        let shown: Vec<String> = failed_steps
+            .iter()
+            .take(5)
+            .map(|s| {
+                let scenario = str_of(s, "scenarioName");
+                let prefix = if scenario.is_empty() {
+                    String::new()
+                } else {
+                    format!("{scenario} › ")
+                };
+                format!(
+                    "{prefix}{}: {}",
+                    str_of(s, "stepName"),
+                    str_of(s, "message")
+                )
+            })
+            .collect();
+        text.push_str(&format!(
+            ". Failed steps ({failed_step_count} total, first {}): {}",
+            shown.len(),
+            shown.join("; ")
+        ));
+    }
+    Ok((text, payload))
+}
+
+/// Undo one applied write. `workspace_id` is the workspace it landed in (the guards read workspace-scoped lists).
+///
+/// Missing targets are treated as already undone (Ok), so a stale card cannot fail noisily; non-empty containers refuse
+/// with an explanation instead of orphaning whatever was created inside them (the caller reverts newest-first).
+pub async fn revert_applied(
+    data: &DataService<FileStorage>,
+    workspace_id: &str,
+    undo: &UndoOp,
+) -> Result<(), String> {
+    let err = |e: orbit_data::DataError| e.to_string();
+    match undo {
+        UndoOp::RemoveCollection { id } => {
+            let Some(collection) = data
+                .collections_in(workspace_id)
+                .into_iter()
+                .find(|c| c.id == *id)
+            else {
+                return Ok(());
+            };
+            if !collection.items.is_empty() {
+                return Err(format!(
+                    "collection `{}` still contains items; revert the changes made inside it first",
+                    collection.name
+                ));
+            }
+            data.remove_collection(id).await.map_err(err)?;
+        }
+        UndoOp::RemoveRequest { id, collection_id } => {
+            if let Some(cid) = collection_id {
+                if let Some(mut collection) = data
+                    .collections_in(workspace_id)
+                    .into_iter()
+                    .find(|c| c.id == *cid)
+                {
+                    if remove_request_node(&mut collection.items, id) {
+                        data.upsert_collection(collection).await.map_err(err)?;
+                    }
+                }
+            }
+            data.remove_request(id).await.map_err(err)?;
+        }
+        UndoOp::RestoreRequest(request) => {
+            data.upsert_request((**request).clone())
+                .await
+                .map_err(err)?;
+        }
+        UndoOp::RemoveActionTemplate { id } => {
+            let usages = data
+                .requests()
+                .into_iter()
+                .filter(|(_, req)| {
+                    req.pre_resolve_actions()
+                        .iter()
+                        .chain(req.pre_actions())
+                        .chain(req.post_actions())
+                        .any(|a| matches!(a, RequestAction::Ref { library_id, .. } if library_id == id))
+                })
+                .count();
+            if usages > 0 {
+                return Err(format!(
+                    "the script-library entry is still referenced by {usages} request(s); revert those changes first"
+                ));
+            }
+            data.remove_action_template(id).await.map_err(err)?;
+        }
+        UndoOp::RestoreActionTemplate { template } => {
+            data.upsert_action_template(ActionTemplateEntry::new(
+                workspace_id.to_string(),
+                (**template).clone(),
+            ))
+            .await
+            .map_err(err)?;
+        }
+        UndoOp::RemoveScenarioFolder { id } => {
+            let has_children = data
+                .scenario_folders_in(workspace_id)
+                .iter()
+                .any(|f| f.parent_id.as_deref() == Some(id.as_str()))
+                || data
+                    .scenarios_in(workspace_id)
+                    .iter()
+                    .any(|s| s.folder_id.as_deref() == Some(id.as_str()));
+            if has_children {
+                return Err(
+                    "the scenario folder is not empty; revert the changes made inside it first"
+                        .into(),
+                );
+            }
+            data.remove_scenario_folder(id).await.map_err(err)?;
+        }
+        UndoOp::RemoveScenario { id } => data.remove_scenario(id).await.map_err(err)?,
+        UndoOp::RestoreScenario(scenario) => {
+            data.upsert_scenario((**scenario).clone())
+                .await
+                .map_err(err)?;
+        }
+        UndoOp::RemoveSuite { id } => data.remove_scenario_suite(id).await.map_err(err)?,
+        UndoOp::RestoreSuite(suite) => {
+            data.upsert_scenario_suite((**suite).clone())
+                .await
+                .map_err(err)?;
+        }
+        UndoOp::RemoveDataSet { id } => data.remove_scenario_data_set(id).await.map_err(err)?,
+        UndoOp::RestoreDataSet(data_set) => {
+            data.upsert_scenario_data_set((**data_set).clone())
+                .await
+                .map_err(err)?;
+        }
+        UndoOp::RemoveEnvironment { id } => data.remove_environment(id).await.map_err(err)?,
+        UndoOp::RestoreEnvironment(env) => {
+            data.upsert_environment((**env).clone())
+                .await
+                .map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Mask environment secret values for anything that leaves the host (proposal cards, tool payloads sent to the model).
+///
+/// Names stay visible so the model can reason about which secrets exist; values are replaced by a fixed mask. With a
+/// `previous` snapshot, a secret whose value changed is marked "(updated)" — otherwise the masked before/after would look
+/// identical and the change card would silently hide that a credential moved.
+fn redact_environment(env: &Environment, previous: Option<&Environment>) -> Value {
+    let mut value = serde_json::to_value(env).unwrap_or(Value::Null);
+    if let Some(secrets) = value.get_mut("secrets").and_then(|s| s.as_object_mut()) {
+        let keys: Vec<String> = secrets.keys().cloned().collect();
+        for key in keys {
+            let mask = match previous {
+                Some(prev) if prev.secrets.get(&key) != env.secrets.get(&key) => "(hidden) updated",
+                _ => "(hidden)",
+            };
+            secrets.insert(key, json!(mask));
+        }
+    }
+    value
+}
+
+/// Remove a request node (recursively) from a collection tree; returns true when it was found.
+fn remove_request_node(items: &mut Vec<CollectionItem>, request_id: &str) -> bool {
+    let before = items.len();
+    items.retain(|item| match item {
+        CollectionItem::Request {
+            request_id: rid, ..
+        } => rid != request_id,
+        _ => true,
+    });
+    let mut removed = items.len() != before;
+    for item in items.iter_mut() {
+        if let CollectionItem::Folder { items, .. } = item {
+            if remove_request_node(items, request_id) {
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
 fn db_err(e: orbit_data::DataError) -> AiError {
     AiError::Tool {
         name: "data".into(),
@@ -1654,10 +2311,26 @@ impl ToolHost for TauriToolHost {
                     vd::canonicalize_actions(obj)
                         .map_err(|e| Self::tool_err(name, e.user_message()))?;
                 }
-                Ok(ToolOutcome::read(
-                    format!("request {} ({})", req.name(), req.protocol()),
-                    value,
-                ))
+                let runnable = matches!(req, ApiRequest::Http(_));
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("runnable".into(), json!(runnable));
+                    if !runnable {
+                        obj.insert(
+                            "runnableNote".into(),
+                            json!("read-only: the assistant only supports HTTP requests; debug this protocol in the interface module"),
+                        );
+                    }
+                }
+                let summary = if runnable {
+                    format!("request {} ({})", req.name(), req.protocol())
+                } else {
+                    format!(
+                        "request {} ({}; read-only for the assistant - only HTTP can be run)",
+                        req.name(),
+                        req.protocol()
+                    )
+                };
+                Ok(ToolOutcome::read(summary, value))
             }
             "list_environments" => {
                 let data = self.environments_json();
@@ -1684,6 +2357,15 @@ impl ToolHost for TauriToolHost {
                     "Recent run reports",
                     self.reports_json(limit),
                 ))
+            }
+            "get_report" => {
+                let report_id = vd::opt_str(args, "reportId");
+                let target_name = vd::opt_str(args, "targetName");
+                let reports = self.raw_reports();
+                let (text, payload) =
+                    compile_report_detail(&reports, report_id.as_deref(), target_name.as_deref())
+                        .map_err(|m| Self::tool_err(name, m))?;
+                Ok(ToolOutcome::read(text, payload))
             }
             "list_action_templates" => {
                 let data = self.action_templates_json();
@@ -1721,6 +2403,17 @@ impl ToolHost for TauriToolHost {
                 let prepared = self
                     .prepare(name, args)?
                     .ok_or_else(|| Self::tool_err(name, "unable to prepare write operation"))?;
+                // Build the inverse first: a missing/unreadable snapshot fails here, before anything is written.
+                // Environment updates need the live entity because the proposal's before snapshot has secret values masked.
+                let live_env = match &prepared.op {
+                    WriteOp::UpdateEnvironment(e) => self
+                        .data
+                        .environments_in(&self.ws())
+                        .into_iter()
+                        .find(|x| x.id == e.id),
+                    _ => None,
+                };
+                let undo = Self::undo_for(&prepared, live_env)?;
                 self.apply(&prepared.op).await?;
                 self.notify_changed(prepared.scope);
                 // Include the id in the summary: this is the **only** place the model can get the new object's id. Previously it only returned "Applied: Create request: Login",
@@ -1739,6 +2432,18 @@ impl ToolHost for TauriToolHost {
                     prepared.before.clone(),
                     prepared.after.clone(),
                 );
+                // Remember how to undo this write so the proposal card can offer "revert" (single change or whole turn).
+                self.applied
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(AppliedWrite {
+                        proposal_id: proposal.id.clone(),
+                        turn_id: self.turn_id.clone(),
+                        scope: prepared.scope,
+                        title: prepared.title.clone(),
+                        workspace_id: self.ws(),
+                        undo,
+                    });
                 Ok(ToolOutcome {
                     ok: true,
                     summary,
@@ -1755,10 +2460,14 @@ impl ToolHost for TauriToolHost {
                     .data
                     .request(&id)
                     .ok_or_else(|| Self::tool_err(name, format!("request {id} does not exist")))?;
+                let protocol = req.protocol().to_string();
                 let ApiRequest::Http(http) = req else {
                     return Err(Self::tool_err(
                         name,
-                        "AI direct execution currently supports HTTP requests only; debug other protocols in the interface module",
+                        format!(
+                            "request {id} uses protocol `{protocol}`: the assistant can run HTTP requests only. \
+                             Tell the user to debug it manually in the interface module instead."
+                        ),
                     ));
                 };
                 let payload = self
@@ -1947,5 +2656,219 @@ mod tests {
             "Suite run complete: 2/3 scenarios passed, 1 not passed"
         );
         assert_eq!(payload["failed"], 1);
+    }
+
+    #[test]
+    fn undo_of_create_removes_and_update_restores_the_before_snapshot() {
+        let workspace = "ws-test";
+        let collection = vd::normalize_collection(&json!({"name": "Demo"}), workspace).unwrap();
+        let create = Prepared {
+            scope: "collection",
+            title: "Create collection: Demo".into(),
+            target: "Workspace".into(),
+            action: ProposalAction::CreateCollection,
+            before: None,
+            after: json!({}),
+            op: WriteOp::CreateCollection(collection.clone()),
+        };
+        match TauriToolHost::undo_for(&create, None).unwrap() {
+            UndoOp::RemoveCollection { id } => assert_eq!(id, collection.id),
+            _ => panic!("creating a collection must undo by removing it"),
+        }
+
+        let existing = vd::normalize_request(&json!({
+            "name": "login", "method": "GET", "url": "https://api.x.com/login"
+        }))
+        .unwrap();
+        let request_id = existing.id().to_string();
+        let mut updated = serde_json::to_value(&existing).unwrap();
+        updated["url"] = json!("https://api.x.com/v2/login");
+        let updated = serde_json::from_value::<ApiRequest>(updated).unwrap();
+        let edit = Prepared {
+            scope: "request",
+            title: "Update request: login".into(),
+            target: "Request login".into(),
+            action: ProposalAction::UpdateRequest {
+                request_id: request_id.clone(),
+            },
+            before: Some(serde_json::to_value(&existing).unwrap()),
+            after: serde_json::to_value(&updated).unwrap(),
+            op: WriteOp::UpdateRequest(updated),
+        };
+        match TauriToolHost::undo_for(&edit, None).unwrap() {
+            UndoOp::RestoreRequest(before) => {
+                assert_eq!(before.id(), request_id);
+                assert_eq!(before.protocol(), "http");
+            }
+            _ => panic!("updating a request must undo by restoring its previous snapshot"),
+        }
+    }
+
+    #[test]
+    fn environment_secret_values_never_leave_the_host() {
+        let before = vd::normalize_environment(
+            &json!({"name":"staging","secrets":{"token":"old-secret","apiKey":"same-secret"}}),
+            "ws",
+        )
+        .unwrap();
+        let after = vd::normalize_environment(
+            &json!({
+                "name":"staging",
+                "secrets":{"token":"new-secret","apiKey":"same-secret"}
+            }),
+            "ws",
+        )
+        .unwrap();
+        let masked_before = redact_environment(&before, None);
+        let masked_after = redact_environment(&after, Some(&before));
+        for secret in ["old-secret", "new-secret", "same-secret"] {
+            assert!(!masked_before.to_string().contains(secret));
+            assert!(!masked_after.to_string().contains(secret));
+        }
+        // A changed secret must still be visible as a change (masked before vs "updated" after)
+        assert_eq!(masked_after["secrets"]["token"], json!("(hidden) updated"));
+        assert_eq!(masked_after["secrets"]["apiKey"], json!("(hidden)"));
+    }
+
+    #[test]
+    fn remove_request_node_removes_nested_tree_nodes() {
+        let mut items = vec![
+            CollectionItem::Folder {
+                id: "f1".into(),
+                name: "folder".into(),
+                items: vec![CollectionItem::Request {
+                    id: "n1".into(),
+                    request_id: "r1".into(),
+                }],
+            },
+            CollectionItem::Request {
+                id: "n2".into(),
+                request_id: "r2".into(),
+            },
+        ];
+        assert!(remove_request_node(&mut items, "r1"));
+        assert!(
+            !remove_request_node(&mut items, "r1"),
+            "second removal is a no-op"
+        );
+        // The folder shell stays; only the request node inside it is detached
+        assert_eq!(items.len(), 2);
+        match &items[0] {
+            CollectionItem::Folder { items, .. } => assert!(items.is_empty()),
+            _ => panic!("folder must remain in the tree"),
+        }
+        assert!(remove_request_node(&mut items, "r2"));
+        assert_eq!(items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reverting_a_created_request_removes_entity_and_tree_node() {
+        let path =
+            std::env::temp_dir().join(format!("orbit-ai-revert-{}.json", uuid::Uuid::new_v4()));
+        let data = DataService::open(FileStorage::new(&path), 1).await.unwrap();
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let collection = vd::normalize_collection(&json!({"name": "Demo"}), &ws).unwrap();
+        let collection_id = collection.id.clone();
+        data.upsert_collection(collection).await.unwrap();
+        let request = vd::normalize_request(&json!({
+            "name": "login", "method": "GET", "url": "https://api.x.com/login"
+        }))
+        .unwrap();
+        let request_id = request.id().to_string();
+        data.upsert_request(request).await.unwrap();
+        let mut tree = data
+            .collections_in(&ws)
+            .into_iter()
+            .find(|c| c.id == collection_id)
+            .unwrap();
+        assert!(insert_request_node(&mut tree.items, &request_id, None));
+        data.upsert_collection(tree).await.unwrap();
+
+        revert_applied(
+            &data,
+            &ws,
+            &UndoOp::RemoveRequest {
+                id: request_id.clone(),
+                collection_id: Some(collection_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(data.request(&request_id).is_none());
+        let tree = data
+            .collections_in(&ws)
+            .into_iter()
+            .find(|c| c.id == collection_id)
+            .unwrap();
+        assert!(tree.items.is_empty(), "tree node must be removed as well");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn report_detail_names_failed_steps_and_compares_with_the_previous_run() {
+        let reports = vec![
+            json!({
+                "id": "r-old", "targetType": "suite", "targetId": "s1", "targetName": "Smoke",
+                "runMode": "serial", "status": "fail", "startedAt": 1000, "durationMs": 1200, "envName": "staging",
+                "totalPass": 6, "totalFail": 4, "totalSkip": 0,
+                "cases": [
+                    { "scenarioId": "c1", "scenarioName": "login", "pass": 4, "fail": 4, "skip": 0, "durationMs": 800, "failedRows": [2], "error": "" }
+                ],
+                "steps": [
+                    { "caseId": "c1", "name": "POST /login", "status": "fail", "message": "expected 200 got 500", "durationMs": 120, "rowIndex": 2 }
+                ]
+            }),
+            json!({
+                "id": "r-new", "targetType": "suite", "targetId": "s1", "targetName": "Smoke",
+                "runMode": "serial", "status": "fail", "startedAt": 2000, "durationMs": 1500, "envName": "staging",
+                "totalPass": 8, "totalFail": 2, "totalSkip": 0,
+                "cases": [
+                    { "scenarioId": "c1", "scenarioName": "login", "pass": 6, "fail": 2, "skip": 0, "durationMs": 900, "failedRows": [], "error": "token missing" },
+                    { "scenarioId": "c2", "scenarioName": "order", "pass": 2, "fail": 0, "skip": 0, "durationMs": 300 }
+                ],
+                "steps": [
+                    { "caseId": "c1", "name": "POST /login", "status": "fail", "message": "status 401", "durationMs": 80 },
+                    { "caseId": "c2", "name": "GET /order", "status": "pass", "message": "", "durationMs": 40 }
+                ]
+            }),
+            json!({
+                "id": "r-other", "targetType": "case", "targetId": "c9", "targetName": "other",
+                "status": "pass", "startedAt": 3000, "durationMs": 100, "totalPass": 1, "totalFail": 0,
+                "cases": [], "steps": []
+            }),
+        ];
+        let (text, payload) = compile_report_detail(&reports, None, Some("smoke")).unwrap();
+        assert_eq!(
+            payload["report"]["id"], "r-new",
+            "case-insensitive target lookup picks the newest matching run"
+        );
+        assert_eq!(payload["previous"]["id"], "r-old");
+        assert_eq!(payload["comparison"]["failDelta"], -2);
+        assert_eq!(payload["comparison"]["status"], "fail -> fail");
+        assert_eq!(payload["report"]["failedStepCount"], 1);
+        assert_eq!(payload["report"]["failedSteps"][0]["scenarioName"], "login");
+        assert!(
+            text.contains("Compared with the previous run r-old"),
+            "{text}"
+        );
+        assert!(text.contains("failed 4 -> 2 (-2)"), "{text}");
+        assert!(text.contains("login › POST /login: status 401"), "{text}");
+        assert!(text.contains("token missing"), "{text}");
+
+        // explicit id wins over target name; a target with no earlier run has nothing to compare
+        let (_, by_id) = compile_report_detail(&reports, Some("r-other"), None).unwrap();
+        assert_eq!(by_id["report"]["id"], "r-other");
+        assert!(by_id.get("previous").is_none());
+
+        // unknown id / empty registry are clear errors rather than silent nulls
+        assert!(compile_report_detail(&reports, Some("missing"), None)
+            .unwrap_err()
+            .contains("does not exist"));
+        assert!(compile_report_detail(&[], None, None)
+            .unwrap_err()
+            .contains("no run reports"));
     }
 }

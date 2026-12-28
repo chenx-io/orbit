@@ -51,6 +51,9 @@ export function toReferenceKind(kind: string): AiReferenceKind {
     case "workspace":
     case "collection":
     case "scenario":
+    case "suite":
+    case "dataset":
+    case "environment":
     case "file":
       return kind;
     default:
@@ -102,6 +105,12 @@ export function buildReferenceCandidates(input: {
     }
   >;
   scenarios: { id: string; name: string; steps: unknown[] }[];
+  /** Suites (optional: older callers only pass collections/requests/scenarios) */
+  suites?: { id: string; name: string; memberIds?: string[] }[];
+  /** CSV data sets */
+  dataSets?: { id: string; name: string; rowCount?: number }[];
+  /** Environments (names only — the chip only pins "this environment" as context) */
+  environments?: { id: string; name: string }[];
   limit?: number;
 }): ReferenceCandidate[] {
   const limit = input.limit ?? 500;
@@ -119,6 +128,25 @@ export function buildReferenceCandidates(input: {
   }
   for (const s of input.scenarios) {
     out.push({ kind: "scenario", id: s.id, name: s.name });
+  }
+  for (const s of input.suites ?? []) {
+    out.push({
+      kind: "suite",
+      id: s.id,
+      name: s.name,
+      detail: s.memberIds ? `${s.memberIds.length}×` : undefined,
+    });
+  }
+  for (const d of input.dataSets ?? []) {
+    out.push({
+      kind: "dataset",
+      id: d.id,
+      name: d.name,
+      detail: d.rowCount !== undefined ? `${d.rowCount}` : undefined,
+    });
+  }
+  for (const e of input.environments ?? []) {
+    out.push({ kind: "environment", id: e.id, name: e.name });
   }
   return out.slice(0, limit);
 }

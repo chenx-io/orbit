@@ -196,6 +196,8 @@ export type AiProposalAction =
   | { type: "updateSuite"; suiteId: string }
   | { type: "createDataSet" }
   | { type: "updateDataSet"; dataSetId: string }
+  | { type: "createEnvironment" }
+  | { type: "updateEnvironment"; environmentId: string }
   /** Create / update a script library item (omitting `templateId` = create) */
   | { type: "saveActionTemplate"; templateId?: string | null }
   /** Delete a script library item (requests referencing it become dangling references) */
@@ -212,6 +214,8 @@ export interface AiProposal {
   after: unknown;
   diffs: AiFieldDiff[];
   createdAt: number;
+  /** Turn that produced the change (filled in by the store from the event; used by "revert this turn") */
+  turnId?: string;
 }
 
 /** The entity selected in the context */
@@ -224,7 +228,14 @@ export interface AiSelection {
 
 /** Kind of object the user explicitly referenced */
 export type AiReferenceKind =
-  "workspace" | "collection" | "request" | "scenario" | "file";
+  | "workspace"
+  | "collection"
+  | "request"
+  | "scenario"
+  | "suite"
+  | "dataset"
+  | "environment"
+  | "file";
 
 /**
  * An object the user explicitly referenced (reference chips above the input box).

@@ -79,6 +79,9 @@ export function Composer({
   const collections = useAppStore((s) => s.collections);
   const requests = useAppStore((s) => s.requests);
   const scenarios = useAppStore((s) => s.scenarios);
+  const suites = useAppStore((s) => s.scenarioSuites);
+  const dataSets = useAppStore((s) => s.scenarioDataSets);
+  const environments = useAppStore((s) => s.environments);
   const usage = useAppStore((s) => s.aiUsage);
   const lastUsage = useAppStore((s) => s.aiLastUsage);
 
@@ -89,8 +92,16 @@ export function Composer({
   const [highlight, setHighlight] = useState(0);
 
   const candidates = useMemo(
-    () => buildReferenceCandidates({ collections, requests, scenarios }),
-    [collections, requests, scenarios],
+    () =>
+      buildReferenceCandidates({
+        collections,
+        requests,
+        scenarios,
+        suites,
+        dataSets,
+        environments,
+      }),
+    [collections, requests, scenarios, suites, dataSets, environments],
   );
   const matches = useMemo(
     () => filterReferenceCandidates(candidates, mention?.query ?? ""),

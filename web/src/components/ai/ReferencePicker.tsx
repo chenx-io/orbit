@@ -8,8 +8,11 @@ import {
   Boxes,
   FileCode,
   FolderTree,
+  Globe,
+  Layers,
   ListChecks,
   Plus,
+  Table2,
   Webhook,
   X,
 } from "lucide-react";
@@ -36,6 +39,9 @@ const KIND_ICONS: Record<AiReferenceKind, typeof Boxes> = {
   collection: FolderTree,
   request: Webhook,
   scenario: ListChecks,
+  suite: Layers,
+  dataset: Table2,
+  environment: Globe,
   file: FileCode,
 };
 
@@ -71,10 +77,16 @@ export function ReferenceAddButton() {
   const collections = useAppStore((s) => s.collections);
   const requests = useAppStore((s) => s.requests);
   const scenarios = useAppStore((s) => s.scenarios);
+  const suites = useAppStore((s) => s.scenarioSuites);
+  const dataSets = useAppStore((s) => s.scenarioDataSets);
+  const environments = useAppStore((s) => s.environments);
 
   const workspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
   const requestRows = Object.values(requests).slice(0, SUBMENU_LIMIT);
   const scenarioRows = scenarios.slice(0, SUBMENU_LIMIT);
+  const suiteRows = suites.slice(0, SUBMENU_LIMIT);
+  const dataSetRows = dataSets.slice(0, SUBMENU_LIMIT);
+  const environmentRows = environments.slice(0, SUBMENU_LIMIT);
 
   return (
     <DropdownMenu>
@@ -156,6 +168,54 @@ export function ReferenceAddButton() {
               name: row.name,
               detail: row.detail,
             })
+          }
+        />
+
+        <EntitySub
+          kind="suite"
+          label={t("ai.reference.suite")}
+          empty={t("ai.reference.noSuites")}
+          rows={suiteRows.map((s) => ({
+            id: s.id,
+            name: s.name,
+            detail: `${s.memberIds.length}`,
+          }))}
+          onPick={(row) =>
+            addReference({
+              kind: "suite",
+              id: row.id,
+              name: row.name,
+              detail: row.detail,
+            })
+          }
+        />
+
+        <EntitySub
+          kind="dataset"
+          label={t("ai.reference.dataSet")}
+          empty={t("ai.reference.noDataSets")}
+          rows={dataSetRows.map((d) => ({
+            id: d.id,
+            name: d.name,
+            detail: `${d.rowCount}`,
+          }))}
+          onPick={(row) =>
+            addReference({
+              kind: "dataset",
+              id: row.id,
+              name: row.name,
+              detail: row.detail,
+            })
+          }
+        />
+
+        <EntitySub
+          kind="environment"
+          label={t("ai.reference.environment")}
+          empty={t("ai.reference.noEnvironments")}
+          rows={environmentRows.map((e) => ({ id: e.id, name: e.name }))}
+          onPick={(row) =>
+            addReference({ kind: "environment", id: row.id, name: row.name })
           }
         />
 

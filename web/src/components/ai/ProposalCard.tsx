@@ -4,7 +4,8 @@
 // (the vast majority) the "before" side is always empty — extremely low information density. Now:
 // - create: a two-column table (field | value), **dropping rows with no information** (empty values, defaults such as "auth.type=none");
 // - update: a three-column table (field | before | after).
-// The card is purely "after-the-fact audit", so it has no action buttons.
+// The card is "after-the-fact audit": changes are already persisted when it appears, and it carries a single action —
+// "revert" — which asks the host to undo this one write (or, via the group button in the message list, the whole turn).
 import { useMemo } from "react";
 import type { AiFieldDiff, AiProposal } from "@/data/aiTypes";
 import { useT } from "@/lib/i18n";
@@ -19,9 +20,17 @@ const MAX_ROWS = 20;
 
 export interface ProposalCardProps {
   proposal: AiProposal;
+  /** Already reverted: the card stays as an audit trail, marked as undone */
+  reverted?: boolean;
+  /** Revert this single change; omitted when reverting is unavailable (e.g. already reverted) */
+  onRevert?: () => void;
 }
 
-export function ProposalCard({ proposal }: ProposalCardProps) {
+export function ProposalCard({
+  proposal,
+  reverted,
+  onRevert,
+}: ProposalCardProps) {
   const { t } = useT();
   const isCreate = !proposal.before;
 
@@ -42,9 +51,26 @@ export function ProposalCard({ proposal }: ProposalCardProps) {
         <span className="min-w-0 flex-1 truncate text-xs font-semibold">
           {proposal.title}
         </span>
-        <span className="shrink-0 text-xs text-success">
-          {t("ai.proposal.applied")}
+        <span
+          className={`shrink-0 text-xs ${reverted ? "text-muted-foreground line-through" : "text-success"}`}
+        >
+          {t(reverted ? "ai.proposal.reverted" : "ai.proposal.applied")}
         </span>
+        {onRevert && !reverted && (
+          <button
+            type="button"
+            title={t("ai.proposal.revertHint")}
+            onClick={(e) => {
+              // The button sits inside <summary>: without this the click would also fold/unfold the card
+              e.preventDefault();
+              e.stopPropagation();
+              onRevert();
+            }}
+            className="shrink-0 cursor-pointer rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:border-destructive/50 hover:text-destructive"
+          >
+            {t("ai.proposal.revert")}
+          </button>
+        )}
       </summary>
       <div className="truncate border-t border-border px-2.5 py-1 text-xs text-muted-foreground">
         {proposal.target}

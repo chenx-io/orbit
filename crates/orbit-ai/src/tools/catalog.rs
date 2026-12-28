@@ -21,6 +21,7 @@ pub const READ_TOOLS: &[&str] = &[
     "list_data_sources",
     "recent_history",
     "list_reports",
+    "get_report",
 ];
 
 /// Write tools (propose and await confirmation by default; persisted directly once the session enables "auto-apply").
@@ -41,6 +42,8 @@ pub const WRITE_TOOLS: &[&str] = &[
     "update_suite",
     "create_data_set",
     "update_data_set",
+    "create_environment",
+    "update_environment",
 ];
 
 /// Execute tools (always require confirmation; load tests also confirm the parameter caps).
@@ -75,27 +78,14 @@ const ACTION_TEMPLATE_SHAPE: &str =
 description? (notes), action (**must** be {type:\"script\",…} or {type:\"db\",…}:\
 it cannot be the built-in interpolation node, nor reference another library item).";
 
-/// List of **protocol-specific fields** outside HTTP (common fields are in [`request_shape`] and [`ACTION_SHAPE`]).
+/// HTTP fields outside the common request shape.
 ///
-/// Earlier prompts only said "websocket/grpc/tcp/udp/sse/graphql need protocol and url",
-/// so the model could only guess field names for these protocols (gRPC's `service`/`streaming`, WS's `messages[]`...);
-/// wrong guesses are swallowed by the untagged union, reporting only the useless "data did not match any variant".
-/// All field names and values are copied from the authoritative structs in `orbit-data::model`; do not change them from memory.
-const PROTOCOL_SHAPES: &str = "\
-Per-protocol fields (all also have id/name/protocol/url + preActions/postActions; actions work exactly as with HTTP):\
-grpc: service (service name), method (rpc name), packageName, serviceName, inputType, outputType,\
-message (request body JSON string), messageTemplate, messageFormat / responseFormat,\
-streaming (`server_streaming`|`client_streaming`|`bidirectional`), metadata[{key,value,enabled}], headers[], auth;\
-websocket: headers[], closeAfter (close after that many messages),\
-messages[{payload,payloadType:`text`|`base64`|`hex`,messageType:`text`|`binary`,preScript,postScript,waitMs}];\
-sse: headers[], maxEvents (max events to receive);\
-tcp: payload (single segment), payloadType, framing{mode:`delimiter`|`fixed`|`read_until_close`|`length_prefix`,delimiter?,fixedLen?,bigEndian?},\
-messages[{payload,payloadType,preScript,postScript,waitMs}];\
-udp: payload, payloadType, messages[...];\
-graphql: query (GraphQL document), variables (JSON string), operationName, headers[], auth;\
-http additionally supports: responses[{id,name,status,contentType,body,description?,schema?}] (response examples/models),\
-cookies[{name,value,domain,path,enabled}], bodyByMode{\"json\":\"…\"} (request body stored per mode).\
-A wrong field name is silently ignored or only reported as 'shape mismatch' - when unsure, read a similar request with get_request and copy it.";
+/// The assistant only creates, edits and runs HTTP requests. WebSocket/gRPC/TCP/UDP/SSE/GraphQL exist in the desktop app
+/// but are not open to the AI: validation rejects them and the host cannot execute them. Their field shapes are deliberately
+/// **not** described to the model any more — advertising them only produced requests the assistant could never verify.
+const HTTP_EXTRA_SHAPE: &str = "\
+HTTP additionally supports: responses[{id,name,status,contentType,body,description?,schema?}] (response examples/models),\
+cookies[{name,value,domain,path,enabled}], bodyByMode{\"json\":\"…\"} (request body stored per mode).";
 
 /// Key field notes for a request definition object (a "shape hint" for the model).
 ///
@@ -104,13 +94,13 @@ A wrong field name is silently ignored or only reported as 'shape mismatch' - wh
 fn request_shape() -> String {
     format!(
         "Request definition object. Common fields: \
-name (request name), protocol (defaults to http; one of http/websocket/grpc/tcp/udp/sse/graphql),\
+name (request name), protocol (always http: the assistant only supports HTTP requests - never emit websocket/grpc/tcp/udp/sse/graphql),\
 method, url, headers[{{key,value,enabled}}], queryParams[], pathParams[],\
 body (string), bodyMode (none/json/xml/form-data/x-www-form-urlencoded/raw/binary),\
 contentType, formParams[], auth{{type:none|bearer|basic|api-key,token/username/password/key/value,addTo}},\
 preActions[...] (**one ordered list**, order = execution order), postActions[...] (runs after the response arrives),\
 assertions[{{...}}] (assertions). Script and database actions share the same pm.* API.\
-{PROTOCOL_SHAPES}\
+{HTTP_EXTRA_SHAPE}\
 {ACTION_SHAPE}\
 **{{type:\"interpolate\"}}** is the built-in 'interpolation' node (turns the request template into the final payload; cannot be deleted/edited):\
 actions **before it** = **pre-interpolation** (scripts/DB queries write variables first, then variable interpolation runs; variables set here are usable in this very request),\
@@ -131,7 +121,8 @@ dataSetId, useDataSet, steps[]: each step {type, name, disabled?, ...}, executed
 request{requestId, extractPath?, extractVar?, extractType?},\
 loop{count, children[]}, condition{expr, children[], elseChildren[]},\
 wait{ms}, group{children[]}, setvar{varKey, varValue}.\
-(id is auto-generated when omitted; requestId must be an existing request id - get it with list_requests first;\
+(id is auto-generated when omitted; requestId must be an existing **HTTP** request id - get it with list_requests first; \
+a step referencing a non-HTTP request is rejected because the assistant cannot run those protocols;\
 extractType is one of jsonpath (default) / jmespath / header / regex / cookie, and extractPath's meaning follows accordingly.)";
 
 /// Key field notes for a suite object.
@@ -177,7 +168,8 @@ Use it to determine collectionId and parentId before creating or editing a reque
         ToolSpec {
             name: "list_requests".into(),
             kind: ToolKind::Read,
-            description: "List request summaries (id, name, protocol, method, URL). Can be filtered by collectionId.".into(),
+            description: "List request summaries (id, name, protocol, method, URL, runnable). Can be filtered by collectionId.\
+Entries with `runnable: false` (non-HTTP protocols) are read-only for the assistant: it cannot edit or run them.".into(),
             parameters: object_schema(
                 json!({ "collectionId": string_prop("collection id; default = all collections") }),
                 &[],
@@ -188,13 +180,15 @@ Use it to determine collectionId and parentId before creating or editing a reque
             kind: ToolKind::Read,
             description: "Read the full definition of a request (including action lists and assertions): preActions / postActions are returned in\
 **execution order** (the built-in interpolation node is in place and legacy single-script fields are folded in), and index in the action-level tools refers to this list.\
-Call it before editing a request or an action.".into(),
+Call it before editing a request or an action. Non-HTTP requests come back with `runnable: false`: read them only, do not try to edit or run them.".into(),
             parameters: object_schema(json!({ "requestId": string_prop("request id") }), &["requestId"]),
         },
         ToolSpec {
             name: "list_environments".into(),
             kind: ToolKind::Read,
-            description: "List environments with their variable names and secret names (**no secret values**).".into(),
+            description: "List environments with their id, name, variable names, secret names and whether they are the active one \
+(**no secret values, and variable values are not listed either - read them with the user**). \
+Use it to get real environment ids for update_environment and run_* calls.".into(),
             parameters: object_schema(json!({}), &[]),
         },
         ToolSpec {
@@ -240,9 +234,24 @@ The datasource of a database action must be one of these ids - a made-up id only
         ToolSpec {
             name: "list_reports".into(),
             kind: ToolKind::Read,
-            description: "List recent automation run and load test report summaries (pass rate, error count, P95).".into(),
+            description: "List recent scenario/suite run report summaries (id, target, status, pass/fail counts, duration). \
+Call get_report with a report id (or targetName) to see which cases and steps failed and how the run compares with the previous one.".into(),
             parameters: object_schema(
                 json!({ "limit": number_prop("number of entries to return, default 10, max 50") }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "get_report".into(),
+            kind: ToolKind::Read,
+            description: "Read one run report in detail: failed scenarios (fail counts, failed data rows, error text), the failing steps with \
+their messages, and a comparison with the previous run of the same target (status / pass / fail / duration deltas). \
+Pick the report with `reportId` (from list_reports) or `targetName` (newest run of that scenario/suite); with neither it returns the latest report.".into(),
+            parameters: object_schema(
+                json!({
+                    "reportId": string_prop("report id from list_reports (optional)"),
+                    "targetName": string_prop("scenario or suite name to look up the newest report for (optional)"),
+                }),
                 &[],
             ),
         },
@@ -469,12 +478,49 @@ passing it = update that item. An update **immediately affects every request ref
                 &["dataSetId", "patch"],
             ),
         },
+        ToolSpec {
+            name: "create_environment".into(),
+            kind: ToolKind::Write,
+            description: "Create an environment: `{{name}}` placeholders in URLs/headers/bodies/scripts resolve to its variables at run time. \
+`variables` and `secrets` are objects of name -> string (quote numbers/booleans, e.g. \"8080\"); secret values are masked in the UI and never echoed back. \
+This does not switch the active environment - tell the user to pick it in the environment selector if the run should default to it.".into(),
+            parameters: object_schema(
+                json!({
+                    "name": string_prop("environment name, e.g. staging"),
+                    "variables": {
+                        "type": "object",
+                        "description": "variable name -> string value, e.g. {\"baseUrl\":\"https://staging.example.com\"}",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "secrets": {
+                        "type": "object",
+                        "description": "secret name -> string value (masked in the UI, never shown again)",
+                        "additionalProperties": { "type": "string" }
+                    }
+                }),
+                &["name"],
+            ),
+        },
+        ToolSpec {
+            name: "update_environment".into(),
+            kind: ToolKind::Write,
+            description: "Edit an existing environment (name, variables, secrets). `patch` has JSON Merge Patch semantics: only the entries given are touched, \
+a `null` value deletes that variable/secret, unmentioned entries keep their current values. \
+Example: {\"variables\":{\"baseUrl\":\"https://staging2.example.com\"}} or {\"secrets\":{\"legacyToken\":null}}. Values must be strings.".into(),
+            parameters: object_schema(
+                json!({
+                    "environmentId": string_prop("environment id (from list_environments)"),
+                    "patch": entity_prop("fields to override: name?, variables?, secrets?"),
+                }),
+                &["environmentId", "patch"],
+            ),
+        },
         // ─── execute (confirm each time) ───
         ToolSpec {
             name: "run_request".into(),
             kind: ToolKind::Execute,
-            description: "Actually send an existing request (goes through the engine for variable interpolation, pre/post actions and assertions)\
-and returns status code, duration, response body summary and assertion results.".into(),
+            description: "Actually send an existing **HTTP** request (goes through the engine for variable interpolation, pre/post actions and assertions)\
+and returns status code, duration, response body summary and assertion results. Only http requests can be run: other protocols are not open to the assistant yet.".into(),
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id"),
@@ -652,34 +698,48 @@ mod tests {
 
     /// Non-HTTP protocol fields must be documented in the shape hint: with only "protocol and url are needed",
     /// the model can only guess field names when editing gRPC / WS / SSE / TCP / UDP / GraphQL requests.
+    /// The assistant only supports HTTP: the request shape must say so and must not advertise the other protocols'
+    /// field shapes any more (doing so produced requests the assistant could neither validate nor execute).
     #[test]
-    fn protocol_shapes_document_non_http_fields() {
+    fn request_shape_is_http_only() {
+        let shape = request_shape();
+        assert!(shape.contains("always http"), "{shape}");
+        assert!(shape.contains("only supports HTTP requests"), "{shape}");
         for token in [
-            "grpc",
-            "serviceName",
-            "streaming",
-            "server_streaming",
-            "messages",
+            "one of http/",
             "closeAfter",
+            "server_streaming",
             "maxEvents",
-            "framing",
-            "read_until_close",
-            "payloadType",
-            "graphql",
             "operationName",
-            "variables",
-            "responses",
-            "cookies",
+            "grpc: service",
+            "websocket: headers",
         ] {
             assert!(
-                PROTOCOL_SHAPES.contains(token),
-                "protocol field hint is missing `{token}`: the AI cannot correctly rewrite requests of that protocol"
+                !shape.to_ascii_lowercase().contains(token),
+                "request shape must not advertise the `{token}` protocol fields: {shape}"
             );
         }
-        assert!(
-            request_shape().contains(PROTOCOL_SHAPES),
-            "the request shape hint must include the protocol field list (both from one source)"
-        );
+        assert!(shape.contains("never emit"), "{shape}");
+        // HTTP-only extras stay documented
+        for token in ["responses", "cookies", "bodyByMode"] {
+            assert!(shape.contains(token), "{shape}");
+        }
+    }
+
+    /// Every tool description that touches protocols must tell the model that non-HTTP requests are read-only / not runnable.
+    #[test]
+    fn tool_descriptions_state_the_http_only_limit() {
+        let all = all_tools();
+        let desc = |name: &str| {
+            all.iter()
+                .find(|t| t.name == name)
+                .map(|t| t.description.clone())
+                .unwrap_or_default()
+        };
+        assert!(desc("list_requests").contains("runnable: false"));
+        assert!(desc("get_request").contains("runnable: false"));
+        assert!(desc("run_request").contains("Only http requests can be run"));
+        assert!(SCENARIO_SHAPE.contains("**HTTP** request"));
     }
 
     /// The scenario shape must cover step-level details (otherwise the model cannot write "skip a step" or "extract by header").

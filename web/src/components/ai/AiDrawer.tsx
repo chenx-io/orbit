@@ -60,6 +60,9 @@ export function AiDrawer() {
   const toolCards = useAppStore((s) => s.aiToolCards);
   const steps = useAppStore((s) => s.aiSteps);
   const applied = useAppStore((s) => s.aiAppliedProposals);
+  const reverted = useAppStore((s) => s.aiRevertedProposals);
+  const revertProposal = useAppStore((s) => s.aiRevertProposal);
+  const revertTurn = useAppStore((s) => s.aiRevertTurn);
   const plan = useAppStore((s) => s.aiPlan);
   const credentials = useAppStore((s) => s.aiCredentials);
   const mode = useAppStore((s) => s.aiSession?.mode ?? s.aiPrefs.mode);
@@ -208,6 +211,9 @@ export function AiDrawer() {
               toolCards={toolCards}
               steps={steps}
               applied={applied}
+              reverted={reverted}
+              onRevertProposal={(id) => void revertProposal(id)}
+              onRevertTurn={(turnId) => void revertTurn(turnId)}
               onDecide={(callId, allow) => void approve(callId, allow)}
             />
           )}

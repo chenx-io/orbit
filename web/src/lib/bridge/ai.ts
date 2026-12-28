@@ -131,6 +131,22 @@ export async function aiContextUsage(
   return tauriInvoke<AiContextUsage>("ai_context_usage", { sessionId });
 }
 
+/**
+ * Undo one applied AI change (the "revert" button on a proposal card).
+ *
+ * Only valid within the current app run: the undo record is kept in process memory alongside the change cards.
+ */
+export async function aiRevertProposal(proposalId: string): Promise<void> {
+  ensureDesktop();
+  return tauriInvoke<void>("ai_revert_proposal", { proposalId });
+}
+
+/** Undo every change applied during one turn, newest first. */
+export async function aiRevertTurn(turnId: string): Promise<void> {
+  ensureDesktop();
+  return tauriInvoke<void>("ai_revert_turn", { turnId });
+}
+
 /** Start a turn (non-blocking; returns turnId immediately). */
 export async function aiStartTurn(
   request: AiStartTurnRequest,
