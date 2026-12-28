@@ -409,8 +409,14 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
             let mut action = action;
             normalize_action_item(&mut action);
             if action_type(&action)? == INTERPOLATE_TYPE {
+                let existing = items
+                    .iter()
+                    .position(|a| action_type(a).ok() == Some(INTERPOLATE_TYPE))
+                    .map(|p| format!(" it already exists at index {p}."))
+                    .unwrap_or_default();
                 return Err(AiError::Invalid(format!(
-                    "The builtin \"interpolate\" node always exists and is unique, so it cannot be inserted: it is maintained by the system and its position defines the pre-/post-interpolation boundary. \
+                    "The builtin \"interpolate\" node always exists and is unique, so it cannot be inserted:{existing} \
+                     It is maintained by the system and its position defines the pre-/post-interpolation boundary. \
                      If you need it elsewhere, use move_action to move other actions instead. {ACTION_SHAPE_HINT}"
                 )));
             }
@@ -426,7 +432,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
                 .ok_or_else(|| bounds_error(label, index, &items, "update"))?
                 .clone();
             if action_type(&current)? == INTERPOLATE_TYPE {
-                return Err(anchor_error(label, "update"));
+                return Err(anchor_error(label, "updated", index, &items));
             }
             let mut merged = current.clone();
             merge_patch(&mut merged, &patch);
@@ -434,9 +440,8 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
             let kind = action_type(&merged)?;
             if kind != action_type(&current)? {
                 return Err(AiError::Invalid(format!(
-                    "An action type cannot be switched via a patch (action #{} is `{}` but the patch gives `{kind}`). \
+                    "An action type cannot be switched via a patch (index {index} is `{}` but the patch gives `{kind}`). \
                      To change the type, delete_action first and then insert_action, or pass insert_action a complete action.",
-                    index + 1,
                     action_type(&current)?
                 )));
             }
@@ -447,7 +452,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
                 .get(index)
                 .ok_or_else(|| bounds_error(label, index, &items, "delete"))?;
             if action_type(current)? == INTERPOLATE_TYPE {
-                return Err(anchor_error(label, "delete"));
+                return Err(anchor_error(label, "deleted", index, &items));
             }
             items.remove(index);
         }
@@ -457,7 +462,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
                 .ok_or_else(|| bounds_error(label, from, &items, "move"))?
                 .clone();
             if action_type(&moved)? == INTERPOLATE_TYPE {
-                return Err(anchor_error(label, "move"));
+                return Err(anchor_error(label, "moved", from, &items));
             }
             if to >= items.len() {
                 return Err(bounds_error(label, to, &items, "move to"));
@@ -591,18 +596,31 @@ fn describe_actions(items: &[Value]) -> String {
 }
 
 fn bounds_error(label: &str, index: usize, items: &[Value], verb: &str) -> AiError {
+    // Only `insert` may use the position after the last action; update / delete / move need an existing index.
+    let range = if items.is_empty() {
+        "the list is empty".to_string()
+    } else if verb == "insert" {
+        format!("0..={}", items.len())
+    } else {
+        format!("0..={}", items.len() - 1)
+    };
     AiError::Invalid(format!(
-        "{label} list has no index {index} (index is 0-based; the usable range when {verb} is 0..={}). Current list: {}. \
-         Call get_request first to read the latest action list, then retry.",
-        items.len(),
+        "{label} list has no index {index} (indices are 0-based; allowed when {verb}: {range}). Current list: {}. \
+         Call get_request first to read the latest action list, then retry with an index from that list.",
         describe_actions(items)
     ))
 }
 
-fn anchor_error(label: &str, verb: &str) -> AiError {
+/// Rejection for touching the builtin interpolate node. It names the node's index and prints the current list with
+/// indices, so the model can pick the right action in one round instead of guessing again (it used to just say
+/// "cannot be updated" and the model retried the neighbouring index).
+fn anchor_error(label: &str, verb: &str, index: usize, items: &[Value]) -> AiError {
     AiError::Invalid(format!(
-        "The builtin \"interpolate\" node cannot be {verb}: it defines the pre-/post-interpolation boundary (actions before it = pre-interpolation, after it = post-interpolation), \
-         and is maintained by the system. Other actions in the {label} list can be edited normally."
+        "Cannot touch the builtin interpolate node: index {index} in the {label} list is that node, which is maintained \
+         by the system (it defines the pre-/post-interpolation boundary: actions before it = pre-interpolation, after it = \
+         post-interpolation) and cannot be {verb}. Current {label} list (0-based): {}. \
+         Retry with the index of the action you actually want to change; leave index {index} untouched.",
+        describe_actions(items)
     ))
 }
 
@@ -2014,6 +2032,54 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("preActions[1]"), "{warnings:?}");
         assert!(warnings[0].contains("no datasource yet"), "{warnings:?}");
+    }
+
+    /// Hitting the builtin interpolate node (or an out-of-range index) must tell the model *which* index it hit and show
+    /// the list with indices, so it corrects itself in one round instead of retrying blind.
+    #[test]
+    fn anchor_and_bounds_errors_name_the_index_and_the_current_list() {
+        let mut req = json!({
+            "name": "login c", "method": "POST", "url": "https://x/login",
+            "preActions": [
+                { "type": "interpolate" },
+                { "type": "script", "code": "pm.environment.set('a','1')" }
+            ]
+        });
+
+        let err = edit_actions(
+            &mut req,
+            ActionList::Pre,
+            ActionOp::Update {
+                index: 0,
+                patch: json!({ "code": "x" }),
+            },
+        )
+        .expect_err("the interpolate node must not be editable")
+        .to_string();
+        assert!(err.contains("cannot be updated"), "{err}");
+        assert!(err.contains("index 0"), "{err}");
+        assert!(err.contains("#0=builtin"), "should print the list: {err}");
+        assert!(err.contains("#1=script"), "should print the list: {err}");
+
+        // Out-of-range delete: 0-based, and the upper bound is the last real index (1), not the length.
+        let err = edit_actions(&mut req, ActionList::Pre, ActionOp::Delete { index: 5 })
+            .expect_err("index 5 does not exist")
+            .to_string();
+        assert!(err.contains("0..=1"), "{err}");
+        assert!(err.contains("Current list"), "{err}");
+
+        // Insert may use the position after the last action: 0..=2 for a two-item list.
+        let err = edit_actions(
+            &mut req,
+            ActionList::Pre,
+            ActionOp::Insert {
+                index: Some(9),
+                action: json!({ "type": "script", "code": "pm.environment.set('b','2')" }),
+            },
+        )
+        .expect_err("insert at 9 must be out of range")
+        .to_string();
+        assert!(err.contains("0..=2"), "{err}");
     }
 
     #[test]
