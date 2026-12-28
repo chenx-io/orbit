@@ -394,6 +394,7 @@ pub fn run() {
             commands::ai::ai_session_list,
             commands::ai::ai_session_load,
             commands::ai::ai_session_save,
+            commands::ai::ai_session_patch,
             commands::ai::ai_session_delete,
             commands::ai::ai_context_usage,
             commands::ai::ai_revert_proposal,

@@ -152,11 +152,13 @@ export {
   aiSessionDelete,
   aiSessionList,
   aiSessionLoad,
+  aiSessionPatch,
   aiSessionSave,
   aiStartTurn,
   aiTestConnection,
   connectAiEvents,
 } from "./ai";
+export type { AiSessionPatch } from "./ai";
 export type {
   AiContextSummary,
   AiContextUsage,

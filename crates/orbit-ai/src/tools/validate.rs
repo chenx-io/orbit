@@ -525,8 +525,7 @@ fn parse_actions_field(field: &str, items: &[Value]) -> AiResult<Vec<RequestActi
         .map(|(i, item)| {
             serde_json::from_value::<RequestAction>(item.clone()).map_err(|e| {
                 AiError::Invalid(format!(
-                    "{field} action #{} cannot be parsed: {e}. {ACTION_SHAPE_HINT}",
-                    i + 1
+                    "{field}[{i}] cannot be parsed: {e}. {ACTION_SHAPE_HINT}"
                 ))
             })
         })

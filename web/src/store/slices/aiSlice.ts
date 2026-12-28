@@ -45,7 +45,7 @@ import {
   aiSessionDelete,
   aiSessionList,
   aiSessionLoad,
-  aiSessionSave,
+  aiSessionPatch,
   aiStartTurn,
   aiTestConnection,
   connectAiEvents,
@@ -343,7 +343,9 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     const next = { ...session, title };
     set({ aiSession: next });
     try {
-      await aiSessionSave(next);
+      // Metadata-only patch: a whole-session save would write the frontend's message snapshot back over messages
+      // the backend may have appended meanwhile (turn still streaming / just finished and not reloaded yet).
+      await aiSessionPatch(session.id, { title });
       await get().aiLoadSessions();
     } catch (e) {
       set({ aiError: toMessage(e) });
@@ -378,7 +380,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     const next = { ...session, providerId, model };
     set({ aiSession: next });
     try {
-      await aiSessionSave(next);
+      await aiSessionPatch(session.id, { providerId, model });
     } catch (e) {
       set({ aiError: toMessage(e) });
     }
@@ -457,7 +459,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     const next = { ...session, mode };
     set({ aiSession: next });
     try {
-      await aiSessionSave(next);
+      await aiSessionPatch(session.id, { mode });
     } catch (e) {
       set({ aiError: toMessage(e) });
     }

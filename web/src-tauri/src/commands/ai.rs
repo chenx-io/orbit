@@ -8,7 +8,8 @@
 //! Lifecycle of one "user turn":
 //! 1. `ai_start_turn`: write the user message -> assemble context and prompt -> spawn the agent loop in the background -> immediately return `turnId`;
 //! 2. during the loop, events go into the buffer and the frontend polls and renders them;
-//! 3. write operations first `preview` a proposal card (not persisted), and only write after the frontend's `ai_approve_tool` resolves the oneshot;
+//! 3. writes in Agent mode persist directly (each one is recorded so the change card / the turn can revert it);
+//!    execution tools (run_request / run_scenario / ...) wait for `ai_approve_tool` to resolve their oneshot;
 //! 4. on completion, append this turn's new messages to the session and persist, and the frontend reloads the session after receiving `TurnFinished`.
 
 use std::collections::{HashMap, HashSet};
@@ -390,6 +391,10 @@ pub fn ai_session_load(state: State<'_, AppState>, id: String) -> Result<AiSessi
 }
 
 /// Save a session (rename / toggle auto-apply / manual edit).
+///
+/// Whole-object save: the caller's copy replaces the stored file, **including `messages`**. Prefer [`ai_session_patch`]
+/// for metadata edits — a stale frontend copy (turn still streaming, or the turn just finished and the session has not
+/// been reloaded yet) would otherwise overwrite messages the backend has already appended.
 #[tauri::command]
 pub fn ai_session_save(state: State<'_, AppState>, session: AiSession) -> Result<(), String> {
     state
@@ -397,6 +402,81 @@ pub fn ai_session_save(state: State<'_, AppState>, session: AiSession) -> Result
         .sessions
         .save(&session)
         .map_err(|e| e.user_message())
+}
+
+/// Metadata-only session edit (rename / mode / model). Messages are never part of it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPatch {
+    /// New title (trimmed; empty is rejected).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// New working mode (`ask` / `agent` / `plan`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Provider config id.
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    /// Model id.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Apply a metadata patch to an already loaded session. `messages`, `plan` and `lastUsage` stay untouched.
+fn apply_session_patch(session: &mut AiSession, patch: SessionPatch) -> Result<(), String> {
+    if let Some(title) = patch.title {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("session title cannot be empty".to_string());
+        }
+        session.title = title.chars().take(80).collect();
+    }
+    if let Some(tag) = patch.mode {
+        session.mode = match tag.trim().to_ascii_lowercase().as_str() {
+            "ask" => orbit_ai::AiMode::Ask,
+            "agent" => orbit_ai::AiMode::Agent,
+            "plan" => orbit_ai::AiMode::Plan,
+            other => {
+                return Err(format!(
+                    "unknown mode `{other}`: expected ask, agent or plan"
+                ))
+            }
+        };
+    }
+    if let Some(provider_id) = patch.provider_id {
+        session.provider_id = Some(provider_id);
+    }
+    if let Some(model) = patch.model {
+        session.model = Some(model);
+    }
+    Ok(())
+}
+
+/// Update only the metadata fields of a session (rename / mode / model).
+///
+/// Why not reuse `ai_session_save`: that command overwrites the whole session file from the frontend's copy. Renaming
+/// or switching mode while a turn is streaming — or in the gap between `TurnFinished` and the session reload — would
+/// write back a stale `messages` list and silently drop the turn's messages. Here the backend loads the current file,
+/// changes the requested fields and saves, so concurrent turn writes cannot be rolled back. Returns the saved session.
+#[tauri::command]
+pub fn ai_session_patch(
+    state: State<'_, AppState>,
+    id: String,
+    patch: SessionPatch,
+) -> Result<AiSession, String> {
+    let mut session = state
+        .ai
+        .sessions
+        .load(&id)
+        .map_err(|e| e.user_message())?;
+    apply_session_patch(&mut session, patch)?;
+    session.updated_at = jiff::Timestamp::now().as_millisecond();
+    state
+        .ai
+        .sessions
+        .save(&session)
+        .map_err(|e| e.user_message())?;
+    Ok(session)
 }
 
 /// Retry / edit-resend: drop everything from `idx` on. An out-of-range index is an error rather than a silent
@@ -766,9 +846,9 @@ pub async fn ai_start_turn(
             updated.messages.push(message);
         }
         updated.updated_at = jiff::Timestamp::now().as_millisecond();
-        // Mode is remembered with the session: reopening this session continues with the same working style.
-        // Do not overwrite `plan` here: it is written by the host during tool calls and may have just been written.
-        updated.mode = mode;
+        // `mode` is already persisted when the turn starts (the turn was launched with it); writing the turn's copy
+        // again here would roll back a mode switch the user made through `ai_session_patch` while the turn was running.
+        // `plan` is written by the host during tool calls and may have just been written — do not touch it either.
         // Report actual token usage of the latest completed turn (providers that do not report usage leave the previous value).
         if outcome.usage.total() > 0 {
             updated.last_usage = Some(outcome.usage);
@@ -1012,6 +1092,58 @@ mod tests {
             2,
             "a rejected rewind must not change history"
         );
+    }
+
+    /// A metadata patch changes only the requested fields: messages (and the rest of the session) stay exactly as
+    /// stored, so a rename typed in the UI can never overwrite messages the backend appended meanwhile.
+    #[test]
+    fn session_patch_updates_metadata_and_keeps_messages() {
+        let mut session = AiSession::new(Some("ws".into()));
+        session.push(orbit_ai::ChatMessage::user("hello"));
+        let before = session.messages.clone();
+
+        apply_session_patch(
+            &mut session,
+            SessionPatch {
+                title: Some("  Renamed chat  ".into()),
+                mode: Some("plan".into()),
+                provider_id: Some("prov-2".into()),
+                model: Some("model-x".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(session.title, "Renamed chat");
+        assert_eq!(session.mode, orbit_ai::AiMode::Plan);
+        assert_eq!(session.provider_id.as_deref(), Some("prov-2"));
+        assert_eq!(session.model.as_deref(), Some("model-x"));
+        assert_eq!(
+            session.messages.len(),
+            before.len(),
+            "messages must be untouched by a metadata patch"
+        );
+        assert_eq!(session.messages[0].text, before[0].text);
+
+        // An empty title and an unknown mode are rejected instead of silently wiping the title / falling back to Agent.
+        let err = apply_session_patch(
+            &mut session,
+            SessionPatch {
+                title: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+        let err = apply_session_patch(
+            &mut session,
+            SessionPatch {
+                mode: Some("turbo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown mode"), "{err}");
+        assert_eq!(session.mode, orbit_ai::AiMode::Plan);
+        assert_eq!(session.title, "Renamed chat");
     }
 
     #[test]

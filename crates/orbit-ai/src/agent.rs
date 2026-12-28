@@ -357,8 +357,7 @@ impl Agent {
                         ToolStatus::Failed,
                         Some("unknown tool".into()),
                     );
-                    let msg =
-                        "No such tool: choose one from the list of available tools.".to_string();
+                    let msg = unknown_tool_message(&call.name);
                     (self.sink)(AiEvent::ToolResult {
                         turn_id: req.turn_id.clone(),
                         call_id: call.id.clone(),
@@ -641,6 +640,31 @@ impl Agent {
     }
 }
 
+/// Error fed back to the model for a tool name that is not in the catalog.
+///
+/// The four action-level tools (`update_action` / `insert_action` / `delete_action` / `move_action`) were merged into
+/// `edit_action(op=…)`. Models keep calling the old names out of habit; naming the replacement with its exact
+/// arguments lets the model self-correct in the same round instead of retrying blindly or giving up.
+fn unknown_tool_message(name: &str) -> String {
+    let hint = match name {
+        "update_action" => {
+            Some("use edit_action with op=\"update\" (requestId, list, index, patch)")
+        }
+        "insert_action" => {
+            Some("use edit_action with op=\"insert\" (requestId, list, action, optional index)")
+        }
+        "delete_action" => Some("use edit_action with op=\"delete\" (requestId, list, index)"),
+        "move_action" => Some("use edit_action with op=\"move\" (requestId, list, index, to)"),
+        _ => None,
+    };
+    match hint {
+        Some(h) => format!(
+            "No such tool `{name}`: the action-level tools were merged into edit_action — {h}. Other tools are limited to the list of available tools."
+        ),
+        None => "No such tool: choose one from the list of available tools.".to_string(),
+    }
+}
+
 /// Extra guidance when a mode denies a call (fed back to the model to steer it onto a legal path).
 fn mode_refusal_hint(mode: AiMode) -> &'static str {
     match mode {
@@ -673,6 +697,23 @@ mod tests {
     use crate::tools::ToolOutcome;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Models that still call the merged action-level tools by their old names get the replacement spelled out
+    /// (tool + arguments), rather than a generic "unknown tool" that invites a blind retry.
+    #[test]
+    fn legacy_action_tool_names_are_redirected_to_edit_action() {
+        let update = unknown_tool_message("update_action");
+        assert!(update.contains("edit_action"), "{update}");
+        assert!(update.contains("op=\"update\""), "{update}");
+        assert!(update.contains("No such tool"), "{update}");
+        assert!(unknown_tool_message("insert_action").contains("op=\"insert\""));
+        assert!(unknown_tool_message("delete_action").contains("op=\"delete\""));
+        assert!(unknown_tool_message("move_action").contains("op=\"move\""));
+        // Any other unknown name keeps the generic hint.
+        let other = unknown_tool_message("teleport");
+        assert!(other.contains("No such tool"), "{other}");
+        assert!(!other.contains("edit_action"), "{other}");
+    }
 
     /// Scripted fake Provider: returns preset text and tool calls per round (text is emitted as deltas).
     struct FakeProvider {

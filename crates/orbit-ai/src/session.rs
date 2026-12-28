@@ -14,7 +14,6 @@ use crate::message::{ChatMessage, Role};
 use crate::mode::AiMode;
 use crate::plan::PlanArtifact;
 
-/// Context budget: total character cap for history messages (about 8k~16k tokens, estimated at 2 chars/token).
 /// Character budget for the history sent to the model (~2 chars per token, so about 32k tokens).
 ///
 /// Tool results can be up to 12k characters each (a full request JSON with its actions), so the earlier 32k budget

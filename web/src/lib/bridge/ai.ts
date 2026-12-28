@@ -9,6 +9,7 @@ import type {
   AiCredentialInput,
   AiCredentialView,
   AiEvent,
+  AiMode,
   AiReferenceFile,
   AiPrefs,
   AiSession,
@@ -106,10 +107,32 @@ export async function aiSessionLoad(id: string): Promise<AiSession> {
   return tauriInvoke<AiSession>("ai_session_load", { id });
 }
 
-/** Save a session (rename / toggle auto-apply). */
+/** Save a session (rename / toggle auto-apply). Whole-object save: prefer `aiSessionPatch` for metadata edits. */
 export async function aiSessionSave(session: AiSession): Promise<void> {
   ensureDesktop();
   await tauriInvoke("ai_session_save", { session });
+}
+
+/** Metadata fields a patch may change; omitted fields stay as stored. Messages are never part of a patch. */
+export interface AiSessionPatch {
+  title?: string;
+  mode?: AiMode;
+  providerId?: string;
+  model?: string;
+}
+
+/**
+ * Update only metadata (title / mode / provider / model) on the backend's copy of a session.
+ *
+ * Used instead of `aiSessionSave` so a rename or mode switch can never write back a stale `messages` list while a
+ * turn is streaming or right after it finished. Returns the stored session.
+ */
+export async function aiSessionPatch(
+  id: string,
+  patch: AiSessionPatch,
+): Promise<AiSession> {
+  ensureDesktop();
+  return tauriInvoke<AiSession>("ai_session_patch", { id, patch });
 }
 
 /** Delete a session. */

@@ -701,13 +701,20 @@ impl TauriToolHost {
                         ),
                     )
                 })?;
-                let mut merged = serde_json::to_value(&existing)?;
+                let before_json = serde_json::to_value(&existing)?;
+                let mut merged = before_json.clone();
                 vd::merge_patch(&mut merged, patch);
                 merged["id"] = json!(request_id);
                 // Only the action fields the patch actually resends are re-checked. A patch that leaves the actions
                 // alone must not be blocked by a legacy bad reference stored on the request (e.g. a db action whose
                 // datasource was deleted): the model has no tool to create datasources and cannot repair it.
-                let mut touched_fields: Vec<&str> = Vec::new();
+                //
+                // When the patch DOES resend an action array, the stored entries it merely repeats are not the
+                // model's output either: the array is compared item by item (canonical view, so the items match what
+                // the model read from get_request) and only the added / changed positions are validated. Checking the
+                // whole field again would make "append one action by resending the list" fail on a legacy bad entry —
+                // the very incident this scoping exists for.
+                let mut touched_fields: Vec<&'static str> = Vec::new();
                 if ["preActions", "preResolveActions", "prereqScript"]
                     .iter()
                     .any(|f| patch.get(*f).is_some())
@@ -720,10 +727,16 @@ impl TauriToolHost {
                 {
                     touched_fields.push("postActions");
                 }
-                let scope = if touched_fields.is_empty() {
-                    vd::ActionRefScope::Skip
+                let positions = if touched_fields.is_empty() {
+                    None
                 } else {
-                    vd::ActionRefScope::Fields(&touched_fields)
+                    changed_action_positions(&before_json, &merged, &touched_fields)
+                };
+                let scope = match (&positions, touched_fields.is_empty()) {
+                    (_, true) => vd::ActionRefScope::Skip,
+                    (Some(pos), false) => vd::ActionRefScope::Only(pos),
+                    // Canonicalizing either side failed (e.g. an unparsable stored action): keep the coarse check.
+                    (None, false) => vd::ActionRefScope::Fields(&touched_fields),
                 };
                 let entity =
                     vd::normalize_request_with_env_scope(&merged, &self.action_env(), scope)
@@ -735,7 +748,7 @@ impl TauriToolHost {
                     action: ProposalAction::UpdateRequest {
                         request_id: request_id.clone(),
                     },
-                    before: Some(serde_json::to_value(&existing)?),
+                    before: Some(before_json.clone()),
                     after: serde_json::to_value(&entity)?,
                     op: WriteOp::UpdateRequest(entity),
                 }
@@ -2936,6 +2949,36 @@ fn summarize_scenario_plan_result(value: &Value, cases: &[Value]) -> (String, Va
     }
 }
 
+/// Positions of the action entries a request patch **adds or rewrites** in the given canonical fields.
+///
+/// Entries that already existed (same value anywhere in the stored list) are skipped: they are not the model's
+/// output, and validating them would re-block the write on a legacy bad reference (see `ActionRefScope`).
+/// `None` when either side cannot be canonicalized — the caller then falls back to checking the whole field.
+fn changed_action_positions(
+    before: &Value,
+    after: &Value,
+    fields: &[&'static str],
+) -> Option<Vec<(&'static str, usize)>> {
+    let mut before = before.clone();
+    let mut after = after.clone();
+    vd::canonicalize_actions(before.as_object_mut()?).ok()?;
+    vd::canonicalize_actions(after.as_object_mut()?).ok()?;
+    let mut out = Vec::new();
+    for field in fields {
+        let Some(items) = after.get(*field).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let stored = before.get(*field).and_then(|v| v.as_array());
+        for (i, item) in items.iter().enumerate() {
+            let existed = stored.is_some_and(|rows| rows.iter().any(|row| row == item));
+            if !existed {
+                out.push((*field, i));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Compact acknowledgement for a successful write, fed back to the model in place of the full `after` snapshot.
 ///
 /// The complete state still travels in the proposal (the UI needs it for the before/after diff). The model only needs
@@ -3883,6 +3926,95 @@ mod tests {
             1,
             "only the interpolation anchor remains"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Resending an action array through `update_request` must only validate the entries the patch adds or rewrites.
+    ///
+    /// A patch that resends `preActions` (JSON Merge Patch replaces arrays wholesale) repeats the stored entries
+    /// verbatim; the legacy bad db action among them is not the model's output and must not re-block the write —
+    /// otherwise "append one action by resending the list" fails with the same incident error all over again.
+    #[tokio::test]
+    async fn update_request_resending_actions_checks_only_new_entries() {
+        let dir = std::env::temp_dir().join(format!("orbit-ai-resend-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let raw = json!({
+            "id": "req-legacy", "name": "登录c", "protocol": "http", "method": "POST", "url": "https://x/login",
+            "preActions": [
+                { "type": "interpolate" },
+                { "type": "db", "datasource": "", "sql": "SELECT 1" }
+            ]
+        });
+        // Stored directly (bypassing validation): this is the state older data is in.
+        let request: ApiRequest = serde_json::from_value(raw).unwrap();
+        data.upsert_request(request).await.unwrap();
+
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: Arc::new(orbit_datasource::DataSourceRegistry::new()),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // 1. Resending the stored entries untouched plus one new script is applied; the leftover is still reported.
+        let out = host
+            .call(
+                "update_request",
+                &json!({
+                    "requestId": "req-legacy",
+                    "patch": { "preActions": [
+                        { "type": "interpolate" },
+                        { "type": "db", "datasource": "", "sql": "SELECT 1" },
+                        { "type": "script", "code": "pm.variables.set('a', '1')" }
+                    ]}
+                }),
+            )
+            .await
+            .expect("repeating the stored entries must not re-block the patch");
+        assert!(out.summary.starts_with("Applied:"), "{}", out.summary);
+        assert!(
+            out.summary.contains("still has 1 action reference"),
+            "{}",
+            out.summary
+        );
+        assert!(out.summary.contains("preActions[1]"), "{}", out.summary);
+
+        // 2. A new entry with a dangling datasource reference is still rejected, at its zero-based index.
+        let err = host
+            .call(
+                "update_request",
+                &json!({
+                    "requestId": "req-legacy",
+                    "patch": { "preActions": [
+                        { "type": "interpolate" },
+                        { "type": "db", "datasource": "", "sql": "SELECT 1" },
+                        { "type": "script", "code": "pm.variables.set('a', '1')" },
+                        { "type": "db", "datasource": "ds-missing", "sql": "SELECT 2" }
+                    ]}
+                }),
+            )
+            .await
+            .expect_err("a new db action with an unknown datasource must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("preActions[3]"), "{msg}");
+        assert!(msg.contains("ds-missing"), "{msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
