@@ -475,7 +475,7 @@ fn zh() -> String {
 （`pm.environment.set` / `pm.variables.set` 写的变量**本次请求的 URL/Header/Body 立刻能用**，适合造随机数据）；\
 **排在它之后**的动作＝**插值后**（`pm.request.*` 拿到的就是**最终报文**，适合签名/加密，\
 它写入的内容不会再被插值）。\
-改**单个**动作用 `update_action` / `insert_action` / `delete_action` / `move_action`\
+改**单个**动作用 `edit_action`（`op` = `update` / `insert` / `delete` / `move`）\
 （`list` + `index` 定位，先用 `get_request` 拿到下标），**不要整表重发 `preActions`**；\
 要复用公共脚本可以引用脚本库库项 `{\"type\":\"ref\",\"library_id\":\"…\"}`\
 （id 先用 `list_action_templates` 取；改库项 → 所有引用处一起生效）。\n\n");
@@ -596,7 +596,7 @@ degrades**. \n\n");
         "- `${=expr}`: arithmetic (`+ - * / %`, parens, variables), e.g. `${=loop.index * 10}`.\n",
     );
     out.push_str("- `{{$category.method}}`: dynamic value (next section).\n");
-    out.push_str("- Pre-request scripts live in **one ordered list** `preActions` that contains a **built-in interpolation node** (`{\"type\":\"interpolate\"}`, not deletable/editable): actions placed **above it** run **before interpolation**, so the variables they set (`pm.environment.set` / `pm.variables.set`) **are usable in this very request's URL/headers/body** (good for random data); actions placed **below it** run once interpolation is done, so `pm.request.*` already holds the **final payload** (good for signing/encryption) and anything they write is sent verbatim. Edit a **single** action with `update_action` / `insert_action` / `delete_action` / `move_action` (`list` + `index`, read `get_request` first) instead of resending the whole list. Reusable scripts can be referenced from the script library (`{\"type\":\"ref\",\"library_id\":\"…\"}`, ids from `list_action_templates`) — editing a library item updates every request that uses it.\n");
+    out.push_str("- Pre-request scripts live in **one ordered list** `preActions` that contains a **built-in interpolation node** (`{\"type\":\"interpolate\"}`, not deletable/editable): actions placed **above it** run **before interpolation**, so the variables they set (`pm.environment.set` / `pm.variables.set`) **are usable in this very request's URL/headers/body** (good for random data); actions placed **below it** run once interpolation is done, so `pm.request.*` already holds the **final payload** (good for signing/encryption) and anything they write is sent verbatim. Edit a **single** action with `edit_action` (`op` = `update` / `insert` / `delete` / `move`; `list` + `index`, read `get_request` first) instead of resending the whole list. Reusable scripts can be referenced from the script library (`{\"type\":\"ref\",\"library_id\":\"…\"}`, ids from `list_action_templates`) — editing a library item updates every request that uses it.\n");
 
     out.push_str(&format!(
         "### 2. Dynamic values (real catalog, {} categories)\n",

@@ -29,10 +29,7 @@ pub const WRITE_TOOLS: &[&str] = &[
     "create_collection",
     "create_request",
     "update_request",
-    "update_action",
-    "insert_action",
-    "delete_action",
-    "move_action",
+    "edit_action",
     "save_action_template",
     "delete_action_template",
     "create_scenario_folder",
@@ -110,7 +107,7 @@ assertions[{{...}}] (assertions). Script and database actions share the same pm.
 actions **before it** = **pre-interpolation** (scripts/DB queries write variables first, then variable interpolation runs; variables set here are usable in this very request),\
 actions **after it** = **post-interpolation** (they see the final payload; good for signing/encryption; edits to pm.request.* are exactly what gets sent).\
 prereqScript / postreqScript are **legacy single-script fields** (folded into the action list: prereqScript means post-interpolation);\
-new configurations must use preActions / postActions, and **a single action is edited with update_action / insert_action / delete_action / move_action**\
+new configurations must use preActions / postActions, and **a single action is edited with edit_action** (op=update/insert/delete/move)\
 (addressed by index; do not resend the whole array - that loses fields easily).\
 URL and script text may use project variable syntax {{{{var}}}} or dynamic values {{{{$category.method}}}}.\
 Minimal valid shape of an HTTP request (always provide the required fields exactly like this):\
@@ -175,7 +172,10 @@ Use it to determine collectionId and parentId before creating or editing a reque
             description: "List request summaries (id, name, protocol, method, URL, runnable). Can be filtered by collectionId.\
 Entries with `runnable: false` (non-HTTP protocols) are read-only for the assistant: it cannot edit or run them.".into(),
             parameters: object_schema(
-                json!({ "collectionId": string_prop("collection id; default = all collections") }),
+                json!({
+                    "collectionId": string_prop("collection id; default = all collections"),
+                    "limit": number_prop("max rows to return, default 20, max 200; the payload reports total/truncated")
+                }),
                 &[],
             ),
         },
@@ -206,8 +206,11 @@ Use it to get real environment ids for update_environment and run_* calls.".into
             kind: ToolKind::Read,
             description: "List automation scenarios (id, name, priority, folder, step count), suites and CSV data sets \
 (id, name, columns, rowCount). Use it to get real ids for create/update_scenario (dataSetId), create_suite / update_suite \
-(memberIds) and run_suite.".into(),
-            parameters: object_schema(json!({}), &[]),
+(memberIds) and run_suite. Each list is capped; total.* holds the real counts.".into(),
+            parameters: object_schema(
+                json!({ "limit": number_prop("max rows per list, default 20, max 200") }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "list_action_templates".into(),
@@ -217,7 +220,10 @@ Use it to get real environment ids for update_environment and run_* calls.".into
 Call it to get real ids before reusing an item via `{{type:\"ref\",library_id:\"…\"}}` (editing the item -> all references take effect immediately).\
 {ACTION_TEMPLATE_SHAPE}"
             ),
-            parameters: object_schema(json!({}), &[]),
+            parameters: object_schema(
+                json!({ "limit": number_prop("max rows to return, default 10, max 200") }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "list_data_sources".into(),
@@ -283,7 +289,9 @@ Pick the report with `reportId` (from list_reports) or `targetName` (newest run 
                 json!({
                     "collectionId": string_prop("target collection id (get it with list_collections first)"),
                     "parentId": string_prop("target folder id; default = collection root"),
-                    "request": entity_prop(&request_shape()),
+                    // The full shape is already in the tool description above: repeating it here doubled the schema
+                    // size of the most expensive tool for no extra information the model could use.
+                    "request": entity_prop("the request definition object (fields and minimal valid shape are described in this tool's description)"),
                 }),
                 &["collectionId", "request"],
             ),
@@ -293,7 +301,7 @@ Pick the report with `reportId` (from list_reports) or `targetName` (newest run 
             kind: ToolKind::Write,
             description: "Edit the **fields** of an existing request. patch is a partial field set (JSON Merge Patch: null deletes the field);\
 it is merged with the current definition before validation, so only the fields to change are needed.\
-To edit a **single action** (e.g. the SQL of a database action or the code of a script) use update_action - doing it here means resending the whole array\
+To edit a **single action** (e.g. the SQL of a database action or the code of a script) use edit_action - doing it here means resending the whole array\
 preActions/postActions, which loses fields easily.".into(),
             parameters: object_schema(
                 json!({
@@ -304,72 +312,27 @@ preActions/postActions, which loses fields easily.".into(),
             ),
         },
         ToolSpec {
-            name: "update_action".into(),
+            name: "edit_action".into(),
             kind: ToolKind::Write,
             description: format!(
-                "Edit **one** action of a request (only the given fields change, the rest keep their values).\
-Typical use: change the SQL of a database action in the pre-request list - patch gives {{\"sql\":\"SELECT …\"}}.\
-{ACTION_LIST_SHAPE} An action type cannot be switched via patch (to change it use delete_action + insert_action).\
-{ACTION_SHAPE}"
-            ),
-            parameters: object_schema(
-                json!({
-                    "requestId": string_prop("request id"),
-                    "list": string_prop("action list: \"pre\" (pre-request, includes the built-in interpolation node) or \"post\" (post-response)"),
-                    "index": number_prop("action index (0-based, includes the built-in interpolation node; from get_request)"),
-                    "patch": entity_prop("fields to override, e.g. {\"sql\":\"SELECT id FROM users\"} or {\"code\":\"sign()\"}"),
-                }),
-                &["requestId", "list", "index", "patch"],
-            ),
-        },
-        ToolSpec {
-            name: "insert_action".into(),
-            kind: ToolKind::Write,
-            description: format!(
-                "Insert an action into a request's action list (omit index = append to the end;\
-appending in the pre-request list means post-interpolation; to place it pre-interpolation point index before the built-in interpolation node).\
+                "Edit **one** action of a request's action list; `op` selects the operation.\
+op=\"update\": patch the fields of the action at `index` (only the given fields change), e.g. patch {{\"sql\":\"SELECT …\"}} for a DB action or {{\"code\":\"…\"}} for a script; an action type cannot be switched via patch (use op=\"delete\" then op=\"insert\").\
+op=\"insert\": add `action` (a full action object) at `index`; omit index = append to the end (in the pre list that is post-interpolation; to place it pre-interpolation insert before the built-in interpolation node).\
+op=\"delete\": remove the action at `index`.\
+op=\"move\": move the action at `index` to `to` (crossing the built-in interpolation node changes timing: before = pre-interpolation, after = post-interpolation).\
 {ACTION_LIST_SHAPE} {ACTION_SHAPE}"
             ),
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id"),
-                    "list": string_prop("action list: \"pre\" or \"post\""),
-                    "index": number_prop("index of the insertion position (0-based; omit = append to the end)"),
-                    "action": entity_prop("action to insert, e.g. {\"type\":\"db\",\"datasource\":\"ds-1\",\"sql\":\"SELECT 1\"}"),
+                    "list": string_prop("action list: \"pre\" (pre-request, includes the built-in interpolation node) or \"post\" (post-response)"),
+                    "op": string_prop("operation: \"update\" | \"insert\" | \"delete\" | \"move\""),
+                    "index": number_prop("0-based action index (from get_request): the target for update/delete/move, the insertion position for insert (omit = append)"),
+                    "patch": entity_prop("op=update: fields to override, e.g. {\"sql\":\"SELECT id FROM users\"} or {\"code\":\"sign()\"}"),
+                    "action": entity_prop("op=insert: the full action to insert, e.g. {\"type\":\"db\",\"datasource\":\"ds-1\",\"sql\":\"SELECT 1\"}"),
+                    "to": number_prop("op=move: destination index (0-based)"),
                 }),
-                &["requestId", "list", "action"],
-            ),
-        },
-        ToolSpec {
-            name: "delete_action".into(),
-            kind: ToolKind::Write,
-            description: format!(
-                "Delete one action from a request's action list (the built-in interpolation node cannot be deleted). {ACTION_LIST_SHAPE}"
-            ),
-            parameters: object_schema(
-                json!({
-                    "requestId": string_prop("request id"),
-                    "list": string_prop("action list: \"pre\" or \"post\""),
-                    "index": number_prop("index of the action to delete (0-based; from get_request)"),
-                }),
-                &["requestId", "list", "index"],
-            ),
-        },
-        ToolSpec {
-            name: "move_action".into(),
-            kind: ToolKind::Write,
-            description: format!(
-                "Move an action within the same action list (the built-in interpolation node cannot be moved).\
-Crossing the built-in interpolation node changes the timing: moving before it = pre-interpolation, after it = post-interpolation. {ACTION_LIST_SHAPE}"
-            ),
-            parameters: object_schema(
-                json!({
-                    "requestId": string_prop("request id"),
-                    "list": string_prop("action list: \"pre\" or \"post\""),
-                    "from": number_prop("source index (0-based)"),
-                    "to": number_prop("target index (0-based)"),
-                }),
-                &["requestId", "list", "from", "to"],
+                &["requestId", "list", "op"],
             ),
         },
         ToolSpec {
@@ -616,56 +579,30 @@ Three executors (`executor`, default `constant-vus`): \
 - `constant-arrival-rate`: `rate` (requests per second) + `durationSec` (+ `rampUpSec`, `vus` = pre-allocated VU pool). \
 Caps enforced by the product: every VU count / stage target is clamped to 0-100, `rate` to 1-500, `durationSec` to 1-120 \
 (a schedule whose total exceeds 120s is rejected). The result reports `applied` and `clamped` when values were reduced - say so when reporting back.".into(),
+            // Compact schema: the executor list and the caps are already spelled out in the description, so the
+            // per-property descriptions only carry what is executor-specific. The verbose oneOf/items blocks for
+            // `stages` and `thresholds` were ~1k characters of JSON the model never needed: validation normalizes both.
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id under load test"),
                     "executor": {
                         "type": "string",
-                        "description": "load model: constant-vus (default) / ramping-vus / constant-arrival-rate",
+                        "description": "constant-vus (default) / ramping-vus / constant-arrival-rate",
                         "enum": ["constant-vus", "ramping-vus", "constant-arrival-rate"],
                     },
-                    "vus": number_prop("constant-vus: virtual users (1-100, clamped); constant-arrival-rate: pre-allocated VUs (1-100, clamped)"),
-                    "durationSec": number_prop("duration in seconds (1-120; clamped)"),
-                    "rampUpSec": number_prop("ramp-up time in seconds (optional)"),
-                    "rate": number_prop("constant-arrival-rate: requests per second (1-500, clamped)"),
-                    "startVus": number_prop("ramping-vus: starting VU count (default 0)"),
-                    "maxVus": number_prop("ramping-vus: maximum VU cap (0 or omitted = no extra cap; values above 100 are clamped)"),
+                    "vus": number_prop("constant-vus: virtual users; constant-arrival-rate: pre-allocated VU pool (0-100)"),
+                    "durationSec": number_prop("duration in seconds (1-120)"),
+                    "rampUpSec": number_prop("optional ramp-up seconds"),
+                    "rate": number_prop("constant-arrival-rate: requests per second (1-500)"),
+                    "startVus": number_prop("ramping-vus: starting VUs (default 0)"),
+                    "maxVus": number_prop("ramping-vus: VU cap; omit or 0 = none (max 100)"),
                     "stages": {
                         "type": "array",
-                        "description": "ramping-vus stages (required for that executor; combined duration must be <= 120s)",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "target": { "type": "number", "description": "target VU count for the stage (0-100)" },
-                                "durationSec": { "type": "number", "description": "stage duration in seconds" },
-                                "ramp": { "type": "string", "enum": ["gradual", "instant", "jmeter"] },
-                                "rampUpSec": { "type": "number", "description": "jmeter ramp: time to reach target (<= durationSec)" },
-                            },
-                            "required": ["target", "durationSec"],
-                            "additionalProperties": false,
-                        },
+                        "description": "ramping-vus: [{target, durationSec, ramp?: gradual|instant|jmeter, rampUpSec?}] - each stage ramps to target then holds; total <= 120s",
                     },
                     "thresholds": {
                         "type": "array",
-                        "description": "pass/fail gates (optional). Either an expression string in engine syntax, e.g. \
-\"http_req_duration: p(95) < 500\" / \"http_req_failed: rate < 0.01\" / \"http_reqs: count > 100\", or an object \
-{\"metric\":\"p95\",\"op\":\"lt\",\"value\":500}. Object metrics: p50/p90/p95/p99/avg/min/max/med (duration ms), \
-errorRate (ratio 0-1), requests (count); ops: lt/lte/gt/gte.",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "metric": { "type": "string" },
-                                        "op": { "type": "string" },
-                                        "value": { "type": "number" }
-                                    },
-                                    "required": ["metric", "op", "value"],
-                                    "additionalProperties": false
-                                }
-                            ]
-                        }
+                        "description": "optional pass/fail gates: expression strings (e.g. \"http_req_duration: p(95) < 500\", \"http_req_failed: rate < 0.01\") or objects {metric,op,value}; metric: p50/p90/p95/p99/avg/min/max/med (ms), errorRate (0-1), requests; op: lt/lte/gt/gte",
                     },
                 }),
                 &["requestId"],
@@ -839,10 +776,7 @@ mod tests {
     #[test]
     fn action_level_tools_are_registered() {
         for name in [
-            "update_action",
-            "insert_action",
-            "delete_action",
-            "move_action",
+            "edit_action",
             "list_action_templates",
             "save_action_template",
             "delete_action_template",
@@ -850,17 +784,44 @@ mod tests {
         ] {
             assert!(kind_of(name).is_some(), "missing tool {name}");
         }
-        let update = all_tools()
+        // The four action operations share one tool: a quarter of the schema text for the same capability.
+        for gone in [
+            "update_action",
+            "insert_action",
+            "delete_action",
+            "move_action",
+        ] {
+            assert!(
+                kind_of(gone).is_none(),
+                "{gone} should be folded into edit_action"
+            );
+        }
+        let edit = all_tools()
             .into_iter()
-            .find(|t| t.name == "update_action")
-            .expect("update_action must exist");
-        let required: Vec<&str> = update.parameters["required"]
+            .find(|t| t.name == "edit_action")
+            .expect("edit_action must exist");
+        let required: Vec<&str> = edit.parameters["required"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(required, vec!["requestId", "list", "index", "patch"]);
+        assert_eq!(required, vec!["requestId", "list", "op"]);
+        // Every operation must be discoverable from the description, otherwise the model guesses parameter names.
+        for token in [
+            "\"update\"",
+            "\"insert\"",
+            "\"delete\"",
+            "\"move\"",
+            "patch",
+            "action",
+            "to",
+        ] {
+            assert!(
+                edit.description.contains(token),
+                "edit_action description is missing {token}"
+            );
+        }
     }
 
     #[test]
@@ -949,10 +910,20 @@ mod tests {
             desc.contains("clamped"),
             "must state the vus/duration caps: {desc}"
         );
-        let threshold_desc = load.parameters["properties"]["thresholds"]["items"]["oneOf"]
-            .as_array()
-            .expect("thresholds accept both expression strings and {metric,op,value} objects");
-        assert_eq!(threshold_desc.len(), 2);
+        // Thresholds are documented in prose (the compact schema has no oneOf block any more): both shapes the host
+        // accepts must still be spelled out, or the model only ever sends one of them.
+        let threshold_desc = load.parameters["properties"]["thresholds"]["description"]
+            .as_str()
+            .expect("thresholds description");
+        assert!(
+            threshold_desc.contains("expression strings"),
+            "{threshold_desc}"
+        );
+        assert!(
+            threshold_desc.contains("{metric,op,value}"),
+            "{threshold_desc}"
+        );
+        assert!(threshold_desc.contains("p95"), "{threshold_desc}");
 
         let list = tools.iter().find(|t| t.name == "list_scenarios").unwrap();
         assert!(

@@ -18,8 +18,13 @@ export type AiAuthStyle = "apiKey" | "bearer";
 
 /** Token usage */
 export interface AiUsage {
+  /** Total input tokens sent, including the cache-served and cache-written parts */
   inputTokens: number;
   outputTokens: number;
+  /** Part of inputTokens served from the provider's prompt cache (billed at a fraction of the input rate) */
+  cacheReadTokens?: number;
+  /** Part of inputTokens written to the prompt cache on this call */
+  cacheWriteTokens?: number;
 }
 
 /** Tool permission tier (plan = planning tools, visible in Plan mode only) */

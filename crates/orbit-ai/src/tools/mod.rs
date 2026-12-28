@@ -108,17 +108,52 @@ impl ToolOutcome {
     /// read tool reached the model as a bare headline ("4 requests in total", "request X (http)") with no ids, indices
     /// or values - the model had to guess (or blind-retry) whenever it needed to act on real data.
     pub fn model_content(&self, max_chars: usize) -> String {
-        let text = if self.payload.is_null() {
-            self.summary.clone()
+        let json = if self.payload.is_null() {
+            None
         } else {
-            match serde_json::to_string(&self.payload) {
-                Ok(json) if !json.is_empty() && json != "null" => {
-                    format!("{}\n{json}", self.summary)
-                }
-                _ => self.summary.clone(),
-            }
+            serde_json::to_string(&self.payload)
+                .ok()
+                .filter(|j| !j.is_empty() && j != "null")
         };
-        crate::tools::validate::clip_text(&text, max_chars)
+        let text = match &json {
+            Some(j) => format!("{}\n{j}", self.summary),
+            None => self.summary.clone(),
+        };
+        if text.chars().count() <= max_chars {
+            return text;
+        }
+        // Over budget: never hand the model half a JSON document (it cannot parse it and burns a round guessing).
+        // Replace the payload with a valid envelope that keeps as much raw text as fits and says what happened.
+        let Some(json) = json else {
+            return crate::tools::validate::clip_text(&self.summary, max_chars);
+        };
+        let total = json.chars().count();
+        let head = self.summary.chars().count() + 1;
+        let mut room = max_chars.saturating_sub(head + 230);
+        loop {
+            if room < 120 {
+                return crate::tools::validate::clip_text(
+                    &format!(
+                        "{}\n{{\"omitted\":\"{total} chars of structured result exceeded the size budget; re-read with a narrower query\"}}",
+                        self.summary
+                    ),
+                    max_chars,
+                );
+            }
+            let preview: String = json.chars().take(room).collect();
+            let envelope = serde_json::json!({
+                "_truncated": true,
+                "originalChars": total,
+                "preview": preview,
+                "hint": "The structured result was too large and was cut to fit the size budget; `preview` is raw text, not parseable JSON. Re-read with a narrower query (e.g. filter by collectionId, or pass a smaller limit) instead of guessing the missing items.",
+            });
+            let out = format!("{}\n{envelope}", self.summary);
+            if out.chars().count() <= max_chars {
+                return out;
+            }
+            // JSON escaping expanded the preview: shrink and retry.
+            room = room * 4 / 5;
+        }
     }
 
     /// Failure result (fed back to the model as `ok: false` so it can correct itself).
@@ -182,6 +217,40 @@ mod tests {
             description: "Run a request".into(),
             parameters: serde_json::json!({"type":"object","properties":{}}),
         }
+    }
+
+    /// A result over budget must still be parseable JSON: the payload is wrapped in an envelope instead of being cut
+    /// mid-document (which used to hand the model a broken JSON string it could only guess about).
+    #[test]
+    fn oversized_result_is_truncated_into_valid_json() {
+        let payload = serde_json::json!({
+            "requests": (0..200)
+                .map(|i| serde_json::json!({ "id": format!("id-{i}"), "name": format!("request {i}"), "url": "https://x/" }))
+                .collect::<Vec<_>>(),
+        });
+        let outcome = ToolOutcome::read("200 requests in total", payload);
+        let content = outcome.model_content(800);
+        assert!(
+            content.chars().count() <= 800,
+            "{}",
+            content.chars().count()
+        );
+        let (summary, rest) = content.split_once('\n').expect("summary line + JSON");
+        assert_eq!(summary, "200 requests in total");
+        let doc: serde_json::Value =
+            serde_json::from_str(rest).expect("truncated result must stay valid JSON");
+        assert_eq!(doc["_truncated"], true);
+        assert!(doc["originalChars"].as_u64().unwrap() > 800);
+        assert!(doc["preview"].as_str().unwrap().contains("id-0"));
+        assert!(doc["hint"].as_str().unwrap().contains("limit"));
+    }
+
+    #[test]
+    fn small_result_has_no_envelope() {
+        let outcome = ToolOutcome::read("ok", serde_json::json!({ "a": 1 }));
+        let content = outcome.model_content(800);
+        assert_eq!(content, "ok\n{\"a\":1}");
+        assert!(!content.contains("_truncated"));
     }
 
     #[test]

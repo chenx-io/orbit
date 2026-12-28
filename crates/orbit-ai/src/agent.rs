@@ -23,10 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AiError;
 use crate::event::{AiEvent, EventSink, ToolStatus};
-use crate::message::{ChatMessage, ProviderDelta, StopReason, ToolCall, Usage};
+use crate::message::{ChatMessage, ProviderDelta, Role, StopReason, ToolCall, Usage};
 use crate::mode::AiMode;
 use crate::provider::{Provider, TurnRequest};
-use crate::session::trim_history_detailed;
+use crate::session::{
+    compact_tool_results, trim_history_detailed, COMPACT_HISTORY_CHARS, KEEP_RECENT_TOOL_RESULTS,
+};
 use crate::tools::catalog::kind_of;
 use crate::tools::validate::clip_text;
 use crate::tools::{ToolHost, ToolKind, ToolSpec};
@@ -100,6 +102,10 @@ pub struct AgentLimits {
     pub retry_attempts: usize,
     /// Base delay of the exponential retry backoff (milliseconds); the n-th retry waits `base * 2^(n-1)`.
     pub retry_base_delay_ms: u64,
+    /// Recent tool results kept verbatim when older bulky ones are folded into stubs; `0` disables folding.
+    pub keep_tool_results: usize,
+    /// History size (characters) above which folding starts.
+    pub compact_history_chars: usize,
 }
 
 impl Default for AgentLimits {
@@ -111,6 +117,8 @@ impl Default for AgentLimits {
             max_tool_output_chars: 12_000,
             retry_attempts: 2,
             retry_base_delay_ms: 800,
+            keep_tool_results: KEEP_RECENT_TOOL_RESULTS,
+            compact_history_chars: COMPACT_HISTORY_CHARS,
         }
     }
 }
@@ -215,21 +223,40 @@ impl Agent {
 
             // Re-trim to the budget on every round: trimming once at the start would only bound the first request, and a
             // long tool chain (each result up to `max_tool_output_chars`) could blow far past the budget by the last round.
-            let (window, dropped) = trim_history_detailed(&history, req.context_budget);
+            let (mut window, dropped) = trim_history_detailed(&history, req.context_budget);
             // Tell the model when older messages fell out of the window: otherwise it silently "forgets" earlier tool
-            // results and answers from memory (e.g. inventing ids that were listed ten messages ago). Appended to the
-            // system prompt rather than inserted as a message so the user/assistant/tool alternation stays valid.
-            let note = (dropped > 0).then(|| {
-                format!(
-                    "{}\n\n[Context note: {dropped} earlier message(s) of this session exceeded the context budget and were \
+            // results and answers from memory (e.g. inventing ids that were listed ten messages ago).
+            //
+            // The note rides on the first message of the window, **not** on the system prompt: the system prompt is the
+            // head of the provider's prompt cache (tools + system), so changing it would invalidate the cached prefix
+            // exactly on the rounds where the context is already large enough to trim.
+            if dropped > 0 {
+                let note = format!(
+                    "[Context note: {dropped} earlier message(s) of this session exceeded the context budget and were \
                      omitted from this request. If you need their ids, indices or contents again, re-read them with the \
-                     matching read tool (get_request / list_* / get_report) instead of guessing from memory.]",
-                    req.system
-                )
-            });
-            let system = note.as_deref().unwrap_or(&req.system);
+                     matching read tool (get_request / list_* / get_report) instead of guessing from memory.]"
+                );
+                match window.first_mut() {
+                    Some(first) if first.role == Role::User => {
+                        first.text = format!("{note}\n\n{}", first.text);
+                    }
+                    _ => {
+                        let mut with_note = Vec::with_capacity(window.len() + 1);
+                        with_note.push(ChatMessage::user(note));
+                        with_note.extend(window);
+                        window = with_note;
+                    }
+                }
+            }
+            // Fold old bulky tool results once the window grows: the whole window is re-sent on every round, and
+            // without folding an early multi-KB result keeps being billed until the turn ends.
+            compact_tool_results(
+                &mut window,
+                self.limits.keep_tool_results,
+                self.limits.compact_history_chars,
+            );
             let (streamed, text, reasoning) = self
-                .stream_round(&req, system, &window, &tools, &cancel)
+                .stream_round(&req, &req.system, &window, &tools, &cancel)
                 .await;
 
             let turn_end = match streamed {
@@ -655,8 +682,10 @@ mod tests {
         message_counts: Arc<Mutex<Vec<usize>>>,
         /// Tool names carried by each round's request (asserts whether mode filtering takes effect).
         tools_seen: Arc<Mutex<Vec<Vec<String>>>>,
-        /// System prompt carried by each round's request (asserts the context note on trimming).
+        /// System prompt carried by each round's request (asserts it stays byte-identical across rounds).
         systems: Arc<Mutex<Vec<String>>>,
+        /// Text of the first message of each round's window (asserts where the context note is attached).
+        first_messages: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeProvider {
@@ -666,12 +695,18 @@ mod tests {
                 message_counts: Arc::new(Mutex::new(vec![])),
                 tools_seen: Arc::new(Mutex::new(vec![])),
                 systems: Arc::new(Mutex::new(vec![])),
+                first_messages: Arc::new(Mutex::new(vec![])),
             }
         }
 
         /// External handle: read the system prompt of each round.
         fn systems_handle(&self) -> Arc<Mutex<Vec<String>>> {
             self.systems.clone()
+        }
+
+        /// External handle: read the first message text of each round's window.
+        fn first_messages_handle(&self) -> Arc<Mutex<Vec<String>>> {
+            self.first_messages.clone()
         }
 
         /// External handle: read the history message count of each round.
@@ -705,6 +740,12 @@ mod tests {
                 .unwrap()
                 .push(req.tools.iter().map(|t| t.name.clone()).collect());
             self.systems.lock().unwrap().push(req.system.to_string());
+            self.first_messages.lock().unwrap().push(
+                req.messages
+                    .first()
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default(),
+            );
             let (text, calls) = self
                 .rounds
                 .lock()
@@ -732,6 +773,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Usage::default()
                 },
             })
         }
@@ -1448,6 +1490,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 3,
                     output_tokens: 2,
+                    ..Usage::default()
                 },
             })
         }
@@ -1597,9 +1640,10 @@ mod tests {
     /// When history is trimmed, the model is told how many earlier messages were dropped (so it re-reads data with
     /// tools instead of answering from a memory that no longer contains the ids).
     #[tokio::test]
-    async fn trimmed_history_appends_a_context_note_to_the_system_prompt() {
+    async fn trimmed_history_notes_the_dropped_count_on_the_first_message() {
         let provider = FakeProvider::new(vec![("done".to_string(), vec![])]);
         let systems = provider.systems_handle();
+        let firsts = provider.first_messages_handle();
         let host = Arc::new(RecordingHost::default());
         let a = Agent::new(
             Box::new(provider),
@@ -1616,25 +1660,34 @@ mod tests {
         let mut req = base_req(msgs, AiMode::Ask);
         req.context_budget = 60;
         a.run(req, CancellationToken::new()).await;
+        // The system prompt is the provider's cached prefix and must stay untouched when trimming kicks in.
         let systems = systems.lock().unwrap();
         assert_eq!(systems.len(), 1);
-        assert!(systems[0].contains("Context note"), "{}", systems[0]);
+        assert_eq!(
+            systems[0], "sys",
+            "system prompt must stay stable for the cache"
+        );
+        // The note is carried by the first kept message instead, together with the dropped count.
+        let firsts = firsts.lock().unwrap();
+        assert!(firsts[0].contains("Context note"), "{}", firsts[0]);
         assert!(
-            systems[0].contains("2 earlier message(s)"),
+            firsts[0].contains("2 earlier message(s)"),
             "must carry the dropped count: {}",
-            systems[0]
+            firsts[0]
         );
         assert!(
-            systems[0].starts_with("sys"),
-            "the original system prompt must stay: {}",
-            systems[0]
+            firsts[0].ends_with("latest question"),
+            "the kept message itself must stay intact: {}",
+            firsts[0]
         );
     }
 
+    /// Trimming must never move the note into the system prompt, and when nothing is dropped the window is untouched.
     #[tokio::test]
     async fn no_context_note_when_nothing_was_trimmed() {
         let provider = FakeProvider::new(vec![("done".to_string(), vec![])]);
         let systems = provider.systems_handle();
+        let firsts = provider.first_messages_handle();
         let host = Arc::new(RecordingHost::default());
         let a = Agent::new(
             Box::new(provider),
@@ -1648,8 +1701,8 @@ mod tests {
             CancellationToken::new(),
         )
         .await;
-        let systems = systems.lock().unwrap();
-        assert_eq!(systems[0], "sys");
+        assert_eq!(systems.lock().unwrap()[0], "sys");
+        assert_eq!(firsts.lock().unwrap()[0], "hi");
     }
 
     #[tokio::test]

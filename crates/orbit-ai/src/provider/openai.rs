@@ -208,12 +208,25 @@ impl OpenAiStreamState {
         let mut deltas = Vec::new();
 
         if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
+            let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            // Providers report the cache-served part of the prompt in different places: OpenAI-shaped APIs use
+            // `prompt_tokens_details.cached_tokens`, DeepSeek uses `prompt_cache_hit_tokens`. It is a subset of
+            // `prompt_tokens` (unlike Anthropic, which reports it separately), so it is recorded, not added.
+            let cached = u
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+                .unwrap_or(0)
+                .min(prompt);
             let usage = Usage {
-                input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                input_tokens: prompt,
                 output_tokens: u
                     .get("completion_tokens")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0),
+                cache_read_tokens: cached,
+                cache_write_tokens: 0,
             };
             if usage.total() > 0 {
                 self.usage = usage;
@@ -436,6 +449,35 @@ mod tests {
         assert_eq!(end.tool_calls.len(), 1);
         assert_eq!(end.tool_calls[0].arguments["id"], "r1");
         assert_eq!(end.stop_reason.normalized(), StopReason::ToolUse);
+    }
+
+    /// Cache-served prompt tokens are parsed from both shapes (OpenAI `prompt_tokens_details.cached_tokens` and
+    /// DeepSeek `prompt_cache_hit_tokens`) and never counted twice: `input_tokens` stays the whole prompt.
+    #[test]
+    fn captures_cached_prompt_tokens_without_double_counting() {
+        let mut st = OpenAiStreamState::default();
+        st.apply(r#"{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":900}}}"#)
+            .unwrap();
+        let u = st.finish().usage;
+        assert_eq!(u.input_tokens, 1000);
+        assert_eq!(u.cache_read_tokens, 900);
+        assert_eq!(u.total(), 1010);
+        assert_eq!(u.cache_hit_percent(), 90);
+
+        let mut st = OpenAiStreamState::default();
+        st.apply(r#"{"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":5,"prompt_cache_hit_tokens":400}}"#)
+            .unwrap();
+        let u = st.finish().usage;
+        assert_eq!(u.input_tokens, 500);
+        assert_eq!(u.cache_read_tokens, 400);
+
+        // A buggy proxy reporting more cached than prompt must not push the ratio over 100%
+        let mut st = OpenAiStreamState::default();
+        st.apply(r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":999}}}"#)
+            .unwrap();
+        let u = st.finish().usage;
+        assert_eq!(u.cache_read_tokens, 100);
+        assert_eq!(u.cache_hit_percent(), 100);
     }
 
     #[test]

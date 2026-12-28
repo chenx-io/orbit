@@ -290,7 +290,7 @@ pub enum ActionRefScope<'a> {
     /// Check only the given `(field, index)` positions; the index is zero-based in the canonical, execution-order list,
     /// the same convention as `get_request` and the `index` argument of the action-level tools.
     Only(&'a [(&'a str, usize)]),
-    /// Check nothing: the operation cannot introduce a new external reference (`delete_action` / `move_action`, or a
+    /// Check nothing: the operation cannot introduce a new external reference (`edit_action` delete / move, or a
     /// patch that does not touch the action fields).
     Skip,
 }
@@ -345,7 +345,7 @@ pub fn action_ref_warnings(obj: &serde_json::Map<String, Value>, env: &ActionEnv
 /// One action's external-reference problem (`None` = fine).
 ///
 /// Indices in the wording are **zero-based**, the same as `get_request`'s arrays and the `index` argument of
-/// `update_action` / `delete_action` / `move_action`; a one-based `#n` here made the model delete the wrong neighbour.
+/// `edit_action` (update / delete / move); a one-based `#n` here made the model delete the wrong neighbour.
 fn action_ref_issue(item: &Value, env: &ActionEnv) -> AiResult<Option<String>> {
     match action_type(item)? {
         REF_TYPE => {
@@ -417,7 +417,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
                 return Err(AiError::Invalid(format!(
                     "The builtin \"interpolate\" node always exists and is unique, so it cannot be inserted:{existing} \
                      It is maintained by the system and its position defines the pre-/post-interpolation boundary. \
-                     If you need it elsewhere, use move_action to move other actions instead. {ACTION_SHAPE_HINT}"
+                     If you need it elsewhere, use edit_action (op=\"move\") to move other actions instead. {ACTION_SHAPE_HINT}"
                 )));
             }
             let at = index.unwrap_or(items.len());
@@ -441,7 +441,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
             if kind != action_type(&current)? {
                 return Err(AiError::Invalid(format!(
                     "An action type cannot be switched via a patch (index {index} is `{}` but the patch gives `{kind}`). \
-                     To change the type, delete_action first and then insert_action, or pass insert_action a complete action.",
+                     To change the type, edit_action op=\"delete\" first and then op=\"insert\" with a complete action.",
                     action_type(&current)?
                 )));
             }
@@ -478,7 +478,7 @@ pub fn edit_actions(request: &mut Value, list: ActionList, op: ActionOp) -> AiRe
 
 /// Lenient normalization of a single action (bare string / missing type -> canonical form), plus a shape check.
 ///
-/// Shared with the insert path in [`edit_actions`]: when `insert_action` is given an action directly it must also tolerate
+/// Shared with the insert path in [`edit_actions`]: when `edit_action` (op=insert) is given an action directly it must also tolerate
 /// the natural spelling `{"code": "…"}` (missing type).
 pub fn normalize_single_action(value: &Value) -> AiResult<Value> {
     let mut action = value.clone();
@@ -492,7 +492,7 @@ pub fn normalize_single_action(value: &Value) -> AiResult<Value> {
     Ok(action)
 }
 
-/// Parse an action object from the model arguments (reused by insert_action / update_action_template).
+/// Parse an action object from the model arguments (reused by edit_action insert and save_action_template).
 pub fn require_object_action(args: &Value, key: &str) -> AiResult<Value> {
     let raw = lookup(args, key)
         .cloned()
@@ -891,7 +891,7 @@ pub fn normalize_request_with_env(value: &Value, env: &ActionEnv) -> AiResult<Ap
 
 /// Same as [`normalize_request_with_env`], but only checks the external references at the given [`ActionRefScope`].
 ///
-/// Used by edits: `update_action` / `insert_action` check just the action they touched, `delete_action` / `move_action`
+/// Used by edits: `edit_action` update / insert check just the action they touched, delete / move
 /// check nothing, and `update_request` checks everything only when the patch resends an action field.
 pub fn normalize_request_with_env_scope(
     value: &Value,
@@ -1977,7 +1977,7 @@ mod tests {
     /// "query failed" rather than "the id was wrong".
     /// A legacy db action whose datasource no longer exists (e.g. empty string) must not block edits that do not
     /// touch it: the model has no tool to create datasources, so a request carrying one used to be unwritable in any
-    /// way (update_request / insert_action / delete_action all failed on the same stored action).
+    /// way (every write on the request failed on the same stored action).
     #[test]
     fn legacy_bad_action_ref_only_blocks_the_scope_it_belongs_to() {
         let env = ActionEnv::new(Vec::new(), Vec::new());
@@ -2231,7 +2231,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("delete_action"), "{err}");
+        assert!(err.to_string().contains("edit_action"), "{err}");
     }
 
     /// Editing an action migrates the legacy fields as well, and the anchor always stays unique (a non-empty list means the legacy fields are semantically ignored).

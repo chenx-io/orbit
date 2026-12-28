@@ -132,8 +132,18 @@ pub fn system_prompt(lang: Language, ctx: &ContextSummary, mode: AiMode) -> Stri
     out.push_str("\n\n");
     // Syntax reference: dynamic value catalog / official assertion comparator names / script API list.
     // Placed after the mode constraints and before the context - handy when generating request definitions, without crowding out attention on the behavior constraints.
-    out.push_str(&crate::syntax::syntax_reference(lang));
-    out.push_str("\n\n");
+    //
+    // Only for modes that can write (Agent / Plan): the reference exists to produce exact definitions, and in Ask mode
+    // it was ~7.5k characters (~75% of the whole prompt) shipped on every round for a mode that only reads.
+    if mode == AiMode::Ask {
+        out.push_str(match lang {
+            Language::Zh => "## 语法参考\n（Ask 模式不注入完整语法参考：本模式不生成可执行的接口/脚本定义。需要精确的断言比较器名、动态值或脚本 API 时，提示用户切到 Agent 模式由助手生成，或先用 get_request 读现有接口参考其写法。）\n\n",
+            Language::En => "## Syntax reference\n(Ask mode omits the full syntax reference: this mode does not produce executable request/script definitions. For exact comparator names, dynamic values or the script API, suggest switching to Agent mode, or read an existing request with get_request to see how it is written.)\n\n",
+        });
+    } else {
+        out.push_str(&crate::syntax::syntax_reference(lang));
+        out.push_str("\n\n");
+    }
     out.push_str(&render_context(lang, ctx));
     out
 }
@@ -411,7 +421,7 @@ const ZH_RULES: &str = r#"你是 Orbit（API 测试工具）内置的 AI 助手�
 ## 工作原则
 1. **先读后写**：任何要引用 id 的操作（改接口、建用例、跑接口）都必须先用读取类工具（list_collections / list_requests / get_request / list_scenarios）拿到真实 id，**绝不编造 id**。
 2. **只做被允许的事**：你的可用工具由当前模式决定（见下文「当前模式」）。工具清单里没有的能力就是不允许的，不要假装自己做过，也不要用文字描述冒充执行结果。
-3. **修改用补丁**：update_request / update_scenario 只传要改的字段（JSON Merge Patch；字段置 null 表示删除），不要重写整个对象。改**单个动作**（如某个数据库动作的 SQL、某段脚本的代码）必须用动作级工具 update_action / insert_action / delete_action / move_action（`list` + `index` 定位，先用 get_request 读当前列表）—— 用 update_request 重发 `preActions` 是**整表替换**，极易丢字段。
+3. **修改用补丁**：update_request / update_scenario 只传要改的字段（JSON Merge Patch；字段置 null 表示删除），不要重写整个对象。改**单个动作**（如某个数据库动作的 SQL、某段脚本的代码）必须用动作级工具 edit_action（`op` = update / insert / delete / move，`list` + `index` 定位，先用 get_request 读当前列表）—— 用 update_request 重发 `preActions` 是**整表替换**，极易丢字段。
 4. **严谨的脚本与断言**：脚本用 `pm.*`、断言用 `assertions` 数组；**具体写法一律照下文「语法参考」**（那是唯一权威，含比较器官方名与脚本 API 清单——不要凭其他产品的记忆写）。两条硬规则：**时长必须带单位**（`"2s"` / `"800ms"`，纯数字会被当成秒，差 1000 倍）；**带请求体时三件套缺一不可**：`bodyMode`（如 `json`）+ `body`（字符串）+ `contentType`（如 `application/json`）——只给 `body` 会被引擎忽略，请求会以空体发出。
 5. **变量与动态值**：接口 URL、Header、Body、脚本中可直接写 `{{变量名}}`（环境变量/全局变量）或动态值 `{{$category.method}}`；执行时由引擎统一插值，**不要自己先替换成具体值**；**动态值只能用「语法参考」里列出的真实 token**，写错会被原样发送（`{{$uuid.v4}}`、`{{$timestamp.ms}}`、`{{$randomInt}}` 这类 Postman 写法在本产品里不存在）。
 6. **安全**：环境密钥的值对你不可见（只给名称）。不要要求用户把 Token/密码贴进对话；需要鉴权时用 `{{变量名}}` 或 auth 配置引用。
@@ -447,7 +457,7 @@ const EN_RULES: &str = r#"You are the built-in AI assistant of Orbit (an API tes
 ## Principles
 1. **Read before write**: always fetch real ids with read tools (list_collections / list_requests / get_request / list_scenarios) before referencing them. Never invent ids.
 2. **Only do what is allowed**: your toolbox is determined by the current mode (see "Current mode" below). Capabilities absent from the tool list are not permitted — never pretend you performed them.
-3. **Patch, don't rewrite**: update_request / update_scenario take only the fields to change (JSON Merge Patch; null deletes a field). For a **single action** (e.g. the SQL of one DB action, the code of one script) always use the action-level tools update_action / insert_action / delete_action / move_action (`list` + `index`, after reading `get_request`) — resending `preActions` through update_request replaces the whole array and easily drops fields.
+3. **Patch, don't rewrite**: update_request / update_scenario take only the fields to change (JSON Merge Patch; null deletes a field). For a **single action** (e.g. the SQL of one DB action, the code of one script) always use the action-level tool edit_action (`op` = update / insert / delete / move, `list` + `index`, after reading `get_request`) — resending `preActions` through update_request replaces the whole array and easily drops fields.
 4. **Scripts and assertions**: scripts use `pm.*`, assertions use the `assertions` array; **follow the "Syntax reference" section below exactly** — it is the single authority (official comparator names, the full script API list). Do not write them from memory of other tools. Two hard rules: **durations need an explicit unit** (`"2s"` / `"800ms"` — a bare number means seconds, off by 1000×); **a request body needs all three**: `bodyMode` (e.g. `json`), `body` (string) and `contentType` (e.g. `application/json`) — `body` alone is ignored and the request goes out empty.
 5. **Variables & dynamic values**: write `{{name}}` or dynamic values `{{$category.method}}` directly in URL / headers / body / scripts; the engine interpolates at run time — never pre-substitute. **Only use the real tokens listed in the Syntax reference**; anything else is sent literally (`{{$uuid.v4}}`, `{{$timestamp.ms}}`, `{{$randomInt}}` do not exist here).
 6. **Security**: environment secret values are not visible to you (names only). Never ask the user to paste tokens.
@@ -479,6 +489,37 @@ const PLAN_BLOCK_EN: &str = r#"## Current mode: Plan (read-only planning)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ask mode only reads: shipping the 7.5k-character syntax reference there was ~75% of the prompt for nothing.
+    /// Agent and Plan still get the full reference (they produce definitions).
+    #[test]
+    fn ask_prompt_omits_the_syntax_reference_but_working_modes_keep_it() {
+        for lang in [Language::Zh, Language::En] {
+            let ask = system_prompt(lang, &ctx(), AiMode::Ask);
+            let agent = system_prompt(lang, &ctx(), AiMode::Agent);
+            let plan = system_prompt(lang, &ctx(), AiMode::Plan);
+            assert!(
+                ask.chars().count() * 2 < agent.chars().count(),
+                "ask prompt should be less than half of agent: ask={} agent={}",
+                ask.chars().count(),
+                agent.chars().count()
+            );
+            assert!(ask.contains("Ask mode") || ask.contains("Ask 模式"));
+            assert!(
+                agent.contains("### 4."),
+                "agent keeps the script API section"
+            );
+            assert!(plan.contains("### 4."), "plan keeps the script API section");
+            assert!(
+                !ask.contains("### 4."),
+                "ask must not carry the script API list"
+            );
+            assert!(
+                ask.contains("Agent"),
+                "ask should point at Agent mode for exact syntax"
+            );
+        }
+    }
 
     fn ctx() -> ContextSummary {
         ContextSummary {

@@ -225,6 +225,65 @@ pub fn history_cost(messages: &[ChatMessage]) -> usize {
     messages.iter().map(message_cost).sum()
 }
 
+/// How many of the most recent tool results stay verbatim when older ones are folded (see [`compact_tool_results`]).
+pub const KEEP_RECENT_TOOL_RESULTS: usize = 3;
+/// Window size (characters, per [`history_cost`]) above which older tool results are folded into stubs.
+pub const COMPACT_HISTORY_CHARS: usize = 24_000;
+/// Results shorter than this are never folded: the stub would cost about as much as the result itself.
+const COMPACT_MIN_RESULT_CHARS: usize = 600;
+/// Prefix of a folded result, used to keep folding idempotent.
+const FOLDED_PREFIX: &str = "[earlier `";
+
+/// Fold all but the most recent `keep` tool results into one-line stubs once the window is larger than `threshold`.
+///
+/// Tool results dominate a long turn's history and the **whole** window is re-sent on every round, so an early 5k-char
+/// `get_request` result stays billed until the turn ends. The stub keeps the result's headline (its first line) so what
+/// the model learned survives ("12 requests in total"), drops the bulky payload, and says how to get it back.
+///
+/// Only the window sent to the model is compacted - the stored session keeps the full messages, and trimming
+/// ([`trim_history_detailed`]) still runs on real sizes. `keep == 0` disables folding. Returns how many messages were folded.
+pub fn compact_tool_results(window: &mut [ChatMessage], keep: usize, threshold: usize) -> usize {
+    if keep == 0 || history_cost(window) <= threshold {
+        return 0;
+    }
+    let tool_positions: Vec<usize> = window
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Tool)
+        .map(|(i, _)| i)
+        .collect();
+    if tool_positions.len() <= keep {
+        return 0;
+    }
+    let cut = tool_positions.len() - keep;
+    let mut folded = 0;
+    for &i in &tool_positions[..cut] {
+        let m = &mut window[i];
+        if m.text.starts_with(FOLDED_PREFIX) {
+            continue;
+        }
+        let len = m.text.chars().count();
+        if len < COMPACT_MIN_RESULT_CHARS {
+            continue;
+        }
+        let name = m.tool_name.clone().unwrap_or_else(|| "tool".to_string());
+        let headline: String = m
+            .text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect();
+        m.text = format!(
+            "{FOLDED_PREFIX}{name}` result folded to save context: {headline} ({len} chars). \
+             Re-call `{name}` if you need that data again.]"
+        );
+        folded += 1;
+    }
+    folded
+}
+
 /// Rough chars -> tokens estimate (about 2 chars/token, consistent with [`DEFAULT_CONTEXT_BUDGET`]).
 pub fn chars_to_tokens(chars: usize) -> usize {
     chars.div_ceil(2)
@@ -426,6 +485,71 @@ mod tests {
 
     /// The detailed variant reports how many leading messages were dropped (feeds the context note to the model and
     /// must agree with `trimmed()` in `context_usage`).
+    /// Older bulky tool results are folded into one-line stubs keeping their headline; the most recent `keep` results
+    /// stay verbatim, small results are left alone, and nothing happens below the threshold or when already folded.
+    #[test]
+    fn compact_tool_results_folds_only_old_bulky_results() {
+        let mut msgs: Vec<ChatMessage> = Vec::new();
+        msgs.push(ChatMessage::user("go"));
+        // 5 tool results, 2000 chars each, different headings
+        for i in 0..5 {
+            let body = format!("headline-{i} {}\n{}", "x".repeat(1980), i);
+            msgs.push(ChatMessage::tool_result("c", "get_request", &body, true));
+        }
+        // Below the threshold: untouched
+        let mut small = msgs.clone();
+        assert_eq!(compact_tool_results(&mut small, 3, 1_000_000), 0);
+        assert!(small[1].text.starts_with("headline-0"));
+        // keep = 0 disables folding
+        let mut disabled = msgs.clone();
+        assert_eq!(compact_tool_results(&mut disabled, 0, 100), 0);
+
+        let before = history_cost(&msgs);
+        assert_eq!(compact_tool_results(&mut msgs, 3, 1000), 2);
+        // Oldest two are stubs that keep the headline and name the tool to re-call
+        assert!(
+            msgs[1]
+                .text
+                .starts_with("[earlier `get_request` result folded"),
+            "{}",
+            msgs[1].text
+        );
+        assert!(msgs[1].text.contains("headline-0"), "{}", msgs[1].text);
+        assert!(msgs[1].text.contains("get_request"), "{}", msgs[1].text);
+        assert!(msgs[2].text.contains("headline-1"), "{}", msgs[2].text);
+        // The 3 most recent stay verbatim
+        for (k, m) in msgs[3..=5].iter().enumerate() {
+            assert!(
+                m.text.starts_with(&format!("headline-{}", k + 2)),
+                "msgs[{}] must stay verbatim",
+                k + 3
+            );
+        }
+        assert!(
+            history_cost(&msgs) < before - 3_500,
+            "folding two 2000-char results must save most of their size ({} -> {})",
+            before,
+            history_cost(&msgs)
+        );
+        // Idempotent: a second pass changes nothing (stubs are recognized)
+        assert_eq!(compact_tool_results(&mut msgs, 3, 1000), 0);
+    }
+
+    #[test]
+    fn small_results_are_not_folded_even_when_old() {
+        let mut msgs: Vec<ChatMessage> = vec![ChatMessage::user("go")];
+        for i in 0..6 {
+            msgs.push(ChatMessage::tool_result(
+                "c",
+                "list_models",
+                format!("m{i}"),
+                true,
+            ));
+        }
+        assert_eq!(compact_tool_results(&mut msgs, 2, 10), 0);
+        assert_eq!(msgs[1].text, "m0");
+    }
+
     #[test]
     fn trim_history_detailed_reports_dropped_count() {
         let msgs: Vec<ChatMessage> = (0..10)

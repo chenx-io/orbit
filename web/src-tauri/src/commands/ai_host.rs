@@ -316,7 +316,7 @@ impl TauriToolHost {
         out
     }
 
-    fn list_requests(&self, collection_id: Option<&str>) -> Value {
+    fn list_requests(&self, collection_id: Option<&str>, limit: usize) -> Value {
         let ws = self.ws();
         let owners = self.request_owners();
         let mut rows = Vec::new();
@@ -345,7 +345,7 @@ impl TauriToolHost {
             }));
         }
         let _ = ws;
-        json!({ "requests": rows })
+        cap_rows(rows, limit, "requests", "Pass collectionId to filter by collection, or a larger limit (max 200); read one request in full with get_request.")
     }
 
     fn environments_json(&self) -> Value {
@@ -395,7 +395,7 @@ impl TauriToolHost {
         json!({ "models": rows })
     }
 
-    fn scenarios_json(&self) -> Value {
+    fn scenarios_json(&self, limit: usize) -> Value {
         let ws = self.ws();
         let folders = self.data.scenario_folders_in(&ws);
         let scenarios: Vec<Value> = self
@@ -441,12 +441,30 @@ impl TauriToolHost {
                 })
             })
             .collect();
-        json!({
-            "scenarios": scenarios,
-            "suites": suites,
-            "folders": folders_json,
-            "dataSets": data_sets
-        })
+        let counts = json!({
+            "scenarios": scenarios.len(),
+            "suites": suites.len(),
+            "folders": folders_json.len(),
+            "dataSets": data_sets.len(),
+        });
+        let truncated = scenarios.len() > limit
+            || suites.len() > limit
+            || folders_json.len() > limit
+            || data_sets.len() > limit;
+        let mut out = json!({
+            "total": counts,
+            "truncated": truncated,
+            "scenarios": cap_ts(scenarios, limit),
+            "suites": cap_ts(suites, limit),
+            "folders": cap_ts(folders_json, limit),
+            "dataSets": cap_ts(data_sets, limit),
+        });
+        if truncated {
+            out["hint"] = json!(
+                "Each list above is capped and total.* holds the real counts: pass a larger limit (max 200) if the item you need is missing."
+            );
+        }
+        out
     }
 
     fn history_json(&self, limit: usize) -> Value {
@@ -563,7 +581,7 @@ impl TauriToolHost {
     }
 
     /// `list_action_templates` response body: id / name / description / kind / full action / reference count.
-    fn action_templates_json(&self) -> Value {
+    fn action_templates_json(&self, limit: usize) -> Value {
         let rows: Vec<Value> = self
             .action_templates()
             .iter()
@@ -578,7 +596,12 @@ impl TauriToolHost {
                 })
             })
             .collect();
-        json!({ "templates": rows })
+        cap_rows(
+            rows,
+            limit,
+            "templates",
+            "Pass a larger limit (max 200) to list more library items.",
+        )
     }
 
     /// `list_data_sources` response body: **only id / name / kind**, never connection strings or credentials.
@@ -721,9 +744,10 @@ impl TauriToolHost {
             //
             // Why not let the model resend the whole preActions table: patch uses JSON Merge Patch, and arrays are **replaced wholesale**,
             // so one missing field loses content. Here the host reads the current action, edits it at the given index, then persists the whole thing.
-            "update_action" | "insert_action" | "delete_action" | "move_action" => {
+            "edit_action" => {
                 let request_id = vd::require_str(args, "requestId")?;
                 let list = vd::ActionList::parse(&vd::require_str(args, "list")?)?;
+                let op_name = vd::require_str(args, "op")?.to_ascii_lowercase();
                 let existing = self.data.request(&request_id).ok_or_else(|| {
                     Self::tool_err(
                         name,
@@ -752,24 +776,38 @@ impl TauriToolHost {
 
                 // `touched` = the index in the canonical list this call writes to; only that action is checked
                 // afterwards (see ActionRefScope). delete / move introduce no new references.
-                let (op, target, touched) = match name {
-                    "update_action" => {
+                let (op, target, touched, verb) = match op_name.as_str() {
+                    "update" => {
                         let index = index_of("index")?;
+                        // `action` is accepted as an alias for `patch`: the model sometimes sends the whole action
+                        // instead of just the changed fields (merge patch keeps this harmless).
                         let patch = args
                             .get("patch")
+                            .or_else(|| args.get("action"))
                             .cloned()
-                            .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
+                            .ok_or_else(|| {
+                                Self::tool_err(
+                                    name,
+                                    "op=update needs a `patch` object with the fields to change (e.g. {\"sql\":\"SELECT 1\"})",
+                                )
+                            })?;
                         (
                             vd::ActionOp::Update { index, patch },
                             target_of(index),
                             Some(index),
+                            "Update",
                         )
                     }
-                    "insert_action" => {
+                    "insert" => {
                         let raw = args
                             .get("action")
                             .cloned()
-                            .ok_or_else(|| Self::tool_err(name, "missing action argument"))?;
+                            .ok_or_else(|| {
+                                Self::tool_err(
+                                    name,
+                                    "op=insert needs an `action` object to insert (e.g. {\"type\":\"script\",\"code\":\"…\"})",
+                                )
+                            })?;
                         // Normalize first (tolerating a bare string / missing type), while blocking "inserting the built-in interpolation node"
                         let action = vd::normalize_single_action(&raw)
                             .map_err(|e| Self::tool_err(name, e.user_message()))?;
@@ -783,28 +821,47 @@ impl TauriToolHost {
                             },
                             Some(action),
                             Some(at),
+                            "Insert",
                         )
                     }
-                    "delete_action" => {
+                    "delete" => {
                         let index = index_of("index")?;
-                        (vd::ActionOp::Delete { index }, target_of(index), None)
+                        (
+                            vd::ActionOp::Delete { index },
+                            target_of(index),
+                            None,
+                            "Delete",
+                        )
                     }
-                    _ => {
-                        let from = index_of("from")?;
+                    "move" => {
+                        // `from` is accepted for index so a model used to a "from/to" pair is not punished for it.
+                        let from = if args.get("index").is_some() {
+                            index_of("index")?
+                        } else {
+                            index_of("from")?
+                        };
                         let to = index_of("to")?;
-                        (vd::ActionOp::Move { from, to }, target_of(from), None)
+                        (
+                            vd::ActionOp::Move { from, to },
+                            target_of(from),
+                            None,
+                            "Move",
+                        )
+                    }
+                    other => {
+                        return Err(Self::tool_err(
+                            name,
+                            format!(
+                                "unknown op `{other}`: use \"update\" (patch index), \"insert\" (action at index), \"delete\" (index) or \"move\" (index -> to)"
+                            ),
+                        ));
                     }
                 };
                 let what = target
                     .as_ref()
                     .map(vd::action_summary)
                     .unwrap_or_else(|| "action".to_string());
-                let title = match name {
-                    "update_action" => format!("Update {}: {what}", list.label()),
-                    "insert_action" => format!("Insert {}: {what}", list.label()),
-                    "delete_action" => format!("Delete {}: {what}", list.label()),
-                    _ => format!("Move {}: {what}", list.label()),
-                };
+                let title = format!("{verb} {}: {what}", list.label());
                 vd::edit_actions(&mut value, list, op)
                     .map_err(|e| Self::tool_err(name, e.user_message()))?;
                 value["id"] = json!(request_id);
@@ -2879,6 +2936,84 @@ fn summarize_scenario_plan_result(value: &Value, cases: &[Value]) -> (String, Va
     }
 }
 
+/// Compact acknowledgement for a successful write, fed back to the model in place of the full `after` snapshot.
+///
+/// The complete state still travels in the proposal (the UI needs it for the before/after diff). The model only needs
+/// confirmation plus the handles its next call addresses: the id, the name, and - for requests - the resulting action
+/// skeleton with indices, so a following `edit_action` can pick its index without re-reading the request. Returning
+/// the whole snapshot instead meant every edit pushed a full request/scenario JSON (several KB) into the history, which
+/// is then re-sent on every following round of the turn.
+fn write_ack(prepared: &Prepared) -> Value {
+    let mut ack = json!({ "applied": true });
+    let Some(obj) = prepared.after.as_object() else {
+        return ack;
+    };
+    if let Some(v) = obj.get("id").filter(|v| !v.is_null()) {
+        ack["id"] = v.clone();
+    }
+    if let Some(v) = obj.get("name").filter(|v| !v.is_null()) {
+        ack["name"] = v.clone();
+    }
+    for key in ["preActions", "postActions"] {
+        if let Some(items) = obj.get(key).and_then(|v| v.as_array()) {
+            if !items.is_empty() {
+                let lines: Vec<String> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| format!("#{i} {}", vd::action_summary(a)))
+                    .collect();
+                ack[key] = json!(lines);
+            }
+        }
+    }
+    ack
+}
+
+/// Default rows returned by list-style read tools (and the hard cap on the `limit` argument).
+///
+/// Everything returned here travels into the model's context on every following round, so a big workspace must not
+/// dump every row: lists are capped (default 20, templates 10) and the payload carries `total` / `truncated` / `hint`
+/// so the model knows it did not see everything and how to narrow the query.
+const LIST_DEFAULT: usize = 20;
+const LIST_TEMPLATES_DEFAULT: usize = 10;
+const LIST_MAX: usize = 200;
+
+fn clamp_list_limit(raw: Option<u64>, default: usize) -> usize {
+    raw.map(|v| v as usize)
+        .unwrap_or(default)
+        .clamp(1, LIST_MAX)
+}
+
+fn cap_ts(rows: Vec<Value>, limit: usize) -> Vec<Value> {
+    rows.into_iter().take(limit).collect()
+}
+
+/// Wrap a list into a capped payload: `total` / `returned` / `truncated` + the rows under `key` (+ `hint` when cut).
+fn cap_rows(rows: Vec<Value>, limit: usize, key: &str, hint: &str) -> Value {
+    let total = rows.len();
+    let returned = total.min(limit);
+    let truncated = total > limit;
+    let mut out = json!({
+        "total": total,
+        "returned": returned,
+        "truncated": truncated,
+        key: rows.into_iter().take(limit).collect::<Vec<_>>(),
+    });
+    if truncated {
+        out["hint"] = json!(hint);
+    }
+    out
+}
+
+/// Headline for a capped list: "N items in total", or "N items in total (showing first M ...)" when cut.
+fn count_summary(noun: &str, total: u64, shown: u64) -> String {
+    if shown < total {
+        format!("{total} {noun} in total (showing first {shown}; pass a larger limit or a filter to see more)")
+    } else {
+        format!("{total} {noun} in total")
+    }
+}
+
 /// Summarize a suite run into a model-readable sentence + structured payload.
 pub fn summarize_suite_result(value: &Value) -> (String, Value) {
     let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2913,14 +3048,12 @@ impl ToolHost for TauriToolHost {
                 self.collections_tree(),
             )),
             "list_requests" => {
-                let data = self.list_requests(vd::opt_str(args, "collectionId").as_deref());
-                let count = data
-                    .get("requests")
-                    .and_then(|r| r.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
+                let limit = clamp_list_limit(vd::opt_u64(args, "limit"), LIST_DEFAULT);
+                let data = self.list_requests(vd::opt_str(args, "collectionId").as_deref(), limit);
+                let total = data.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                let shown = data.get("returned").and_then(|v| v.as_u64()).unwrap_or(0);
                 Ok(ToolOutcome::read(
-                    format!("{count} requests in total"),
+                    count_summary("requests", total, shown),
                     data,
                 ))
             }
@@ -2931,7 +3064,7 @@ impl ToolHost for TauriToolHost {
                     .request(&id)
                     .ok_or_else(|| Self::tool_err(name, format!("request {id} does not exist")))?;
                 // Return an **execution-order** view: the action list is already normalized (the built-in interpolation node is in place, legacy single-script fields merged in),
-                // so the indices the model computes from it line up exactly with update_action / delete_action and the like.
+                // so the indices the model computes from it line up exactly with edit_action.
                 let mut value = serde_json::to_value(&req)?;
                 if let Some(obj) = value.as_object_mut() {
                     vd::canonicalize_actions(obj)
@@ -2966,10 +3099,24 @@ impl ToolHost for TauriToolHost {
                 ))
             }
             "list_models" => Ok(ToolOutcome::read("Data model list", self.models_json())),
-            "list_scenarios" => Ok(ToolOutcome::read(
-                "Automation scenarios and suites list",
-                self.scenarios_json(),
-            )),
+            "list_scenarios" => {
+                let limit = clamp_list_limit(vd::opt_u64(args, "limit"), LIST_DEFAULT);
+                let data = self.scenarios_json(limit);
+                let total = &data["total"];
+                let summary = format!(
+                    "Automation list: {} scenarios, {} suites, {} folders, {} data sets{}",
+                    total["scenarios"],
+                    total["suites"],
+                    total["folders"],
+                    total["dataSets"],
+                    if data["truncated"] == json!(true) {
+                        format!(" (each capped at {limit})")
+                    } else {
+                        String::new()
+                    }
+                );
+                Ok(ToolOutcome::read(summary, data))
+            }
             "recent_history" => {
                 let limit = vd::opt_u64(args, "limit").unwrap_or(20) as usize;
                 Ok(ToolOutcome::read(
@@ -2994,14 +3141,12 @@ impl ToolHost for TauriToolHost {
                 Ok(ToolOutcome::read(text, payload))
             }
             "list_action_templates" => {
-                let data = self.action_templates_json();
-                let count = data
-                    .get("templates")
-                    .and_then(|t| t.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
+                let limit = clamp_list_limit(vd::opt_u64(args, "limit"), LIST_TEMPLATES_DEFAULT);
+                let data = self.action_templates_json(limit);
+                let total = data.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                let shown = data.get("returned").and_then(|v| v.as_u64()).unwrap_or(0);
                 Ok(ToolOutcome::read(
-                    format!("{count} library entries in total"),
+                    count_summary("library entries", total, shown),
                     data,
                 ))
             }
@@ -3086,7 +3231,7 @@ impl ToolHost for TauriToolHost {
                 Ok(ToolOutcome {
                     ok: true,
                     summary,
-                    payload: prepared.after,
+                    payload: write_ack(&prepared),
                     proposal: Some(proposal),
                     plan: None,
                 })
@@ -3399,6 +3544,236 @@ mod tests {
         assert_eq!(items.len(), 1);
     }
 
+    /// One tool, four operations: the merged `edit_action` must keep every behaviour of the four tools it replaced
+    /// (insert position, patch, move, delete) and reject an unknown op with an actionable message.
+    #[tokio::test]
+    async fn edit_action_handles_all_four_ops_with_one_tool() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit-ai-editaction-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let req = vd::normalize_request(&json!({
+            "name": "login", "method": "POST", "url": "https://x/login",
+            "preActions": [{ "type": "script", "code": "pm.environment.set('b', '2')" }]
+        }))
+        .unwrap();
+        let id = req.id().to_string();
+        data.upsert_request(req).await.unwrap();
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: Arc::new(orbit_datasource::DataSourceRegistry::new()),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let codes = || -> Vec<String> {
+            data.request(&id)
+                .unwrap()
+                .pre_actions()
+                .iter()
+                .map(|a| {
+                    serde_json::to_value(a)
+                        .unwrap()
+                        .get("code")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("<anchor>")
+                        .to_string()
+                })
+                .collect()
+        };
+        // Normalized request: [interpolate, script(b)]
+        assert_eq!(codes().len(), 2);
+
+        // op=insert at index 0 places the new action *before* the interpolation node (pre-interpolation).
+        host.call(
+            "edit_action",
+            &json!({
+                "requestId": id, "list": "pre", "op": "insert", "index": 0,
+                "action": { "type": "script", "code": "pm.environment.set('a', '1')" }
+            }),
+        )
+        .await
+        .expect("insert before the anchor");
+        assert!(codes()[0].contains("'a'"), "{:?}", codes());
+
+        // op=update patches only the given field.
+        let out = host
+            .call(
+                "edit_action",
+                &json!({ "requestId": id, "list": "pre", "op": "update", "index": 0, "patch": { "code": "pm.environment.set('a', '9')" } }),
+            )
+            .await
+            .expect("update");
+        assert!(
+            out.summary.starts_with("Applied: Update pre-actions"),
+            "{}",
+            out.summary
+        );
+        assert!(codes()[0].contains("'9'"), "{:?}", codes());
+        // C1: the model gets a compact acknowledgement (id + action skeleton), not the whole request snapshot;
+        // the full after-state still rides in the proposal for the UI diff.
+        assert_eq!(out.payload["applied"], true);
+        assert_eq!(out.payload["id"], id);
+        let skeleton = out.payload["preActions"]
+            .as_array()
+            .expect("action skeleton");
+        assert!(
+            skeleton[0].as_str().unwrap().starts_with("#0 script"),
+            "{skeleton:?}"
+        );
+        assert!(
+            out.payload.get("headers").is_none(),
+            "no full snapshot: {}",
+            out.payload
+        );
+        let proposal = out.proposal.as_ref().expect("proposal for the UI diff");
+        assert_eq!(
+            proposal.after["name"], "login",
+            "proposal must still carry the full after-state"
+        );
+        assert!(
+            out.payload.to_string().chars().count() < 300,
+            "ack must stay tiny: {}",
+            out.payload
+        );
+
+        // op=move takes `index` as source and `to` as destination (the `from` alias works too).
+        host.call(
+            "edit_action",
+            &json!({ "requestId": id, "list": "pre", "op": "move", "index": 0, "to": 2 }),
+        )
+        .await
+        .expect("move");
+        assert!(codes()[2].contains("'9'"), "{:?}", codes());
+
+        // op=delete removes the action.
+        host.call(
+            "edit_action",
+            &json!({ "requestId": id, "list": "pre", "op": "delete", "index": 2 }),
+        )
+        .await
+        .expect("delete");
+        assert_eq!(codes().len(), 2);
+
+        // Actionable errors: unknown op lists the valid ones, missing patch names the parameter.
+        let err = host
+            .call(
+                "edit_action",
+                &json!({ "requestId": id, "list": "pre", "op": "upsert", "index": 0 }),
+            )
+            .await
+            .expect_err("unknown op")
+            .to_string();
+        assert!(err.contains("unknown op `upsert`"), "{err}");
+        assert!(err.contains("\"insert\""), "{err}");
+        let err = host
+            .call(
+                "edit_action",
+                &json!({ "requestId": id, "list": "pre", "op": "update", "index": 0 }),
+            )
+            .await
+            .expect_err("missing patch")
+            .to_string();
+        assert!(err.contains("patch"), "{err}");
+
+        // The old per-operation tool names are gone.
+        assert!(host.call("update_action", &json!({})).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// List-style reads are capped and self-describing: a large workspace must not dump every row into the model's
+    /// context, but the payload has to say that it was cut (total / returned / truncated / hint) so the model asks for
+    /// the rest instead of assuming the list is complete.
+    #[tokio::test]
+    async fn list_reads_are_capped_and_report_totals() {
+        let dir = std::env::temp_dir().join(format!("orbit-ai-listcap-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        for i in 0..25 {
+            let req = vd::normalize_request(&json!({
+                "name": format!("r{i}"), "method": "GET", "url": format!("https://x/{i}")
+            }))
+            .unwrap();
+            data.upsert_request(req).await.unwrap();
+        }
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: Arc::new(orbit_datasource::DataSourceRegistry::new()),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // Default limit: 20 of 25, and the headline + payload both say so.
+        let out = host.call("list_requests", &json!({})).await.unwrap();
+        assert_eq!(out.payload["total"], 25);
+        assert_eq!(out.payload["returned"], 20);
+        assert_eq!(out.payload["truncated"], true);
+        assert_eq!(out.payload["requests"].as_array().unwrap().len(), 20);
+        assert!(out.payload["hint"]
+            .as_str()
+            .unwrap()
+            .contains("collectionId"));
+        assert!(
+            out.summary.contains("25 requests in total"),
+            "{}",
+            out.summary
+        );
+        assert!(out.summary.contains("showing first 20"), "{}", out.summary);
+
+        // Explicit limit wins; a limit above the cap is clamped to 200 (so 25 rows all come back, untruncated).
+        let out = host
+            .call("list_requests", &json!({ "limit": 5 }))
+            .await
+            .unwrap();
+        assert_eq!(out.payload["returned"], 5);
+        assert_eq!(out.payload["truncated"], true);
+        let out = host
+            .call("list_requests", &json!({ "limit": 9999 }))
+            .await
+            .unwrap();
+        assert_eq!(out.payload["returned"], 25);
+        assert_eq!(out.payload["truncated"], false);
+        assert!(out.payload.get("hint").is_none());
+        assert_eq!(out.summary, "25 requests in total");
+
+        // Scenarios/suites/data sets share the same cap and carry totals for each list.
+        let out = host.call("list_scenarios", &json!({})).await.unwrap();
+        assert_eq!(out.payload["total"]["scenarios"], 0);
+        assert_eq!(out.payload["truncated"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Regression for a request that already carries a broken db action (datasource deleted, so `datasource` is "").
     ///
     /// Before: every write on that request (update_request, insert_action, delete_action ...) failed validation on the
@@ -3466,9 +3841,9 @@ mod tests {
         // 2. Inserting into the post list works as well.
         let out = host
             .call(
-                "insert_action",
+                "edit_action",
                 &json!({
-                    "requestId": "req-legacy", "list": "post",
+                    "requestId": "req-legacy", "list": "post", "op": "insert",
                     "action": { "type": "script", "code": "pm.environment.set('token', 'x')" }
                 }),
             )
@@ -3479,8 +3854,8 @@ mod tests {
         // 3. Touching the broken action itself is rejected with the zero-based index of the canonical list.
         let err = host
             .call(
-                "update_action",
-                &json!({ "requestId": "req-legacy", "list": "pre", "index": 1, "patch": { "sql": "SELECT 2" } }),
+                "edit_action",
+                &json!({ "requestId": "req-legacy", "list": "pre", "op": "update", "index": 1, "patch": { "sql": "SELECT 2" } }),
             )
             .await
             .expect_err("editing the broken db action must still be rejected");
@@ -3491,8 +3866,8 @@ mod tests {
         // 4. Deleting the broken action succeeds; afterwards the request is clean.
         let out = host
             .call(
-                "delete_action",
-                &json!({ "requestId": "req-legacy", "list": "pre", "index": 1 }),
+                "edit_action",
+                &json!({ "requestId": "req-legacy", "list": "pre", "op": "delete", "index": 1 }),
             )
             .await
             .expect("deleting the broken action must succeed");

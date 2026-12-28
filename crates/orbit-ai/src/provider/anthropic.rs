@@ -90,7 +90,13 @@ impl Provider for AnthropicProvider {
     }
 }
 
-/// Build the request body.
+/// Marks a prompt-cache breakpoint (Anthropic prompt caching: content up to here is cached and reused by later calls).
+fn cache_breakpoint() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
+/// Build the request body (Anthropic Messages API), marking prompt-cache breakpoints on tools, system and the last
+/// message so the repeated prefix is served from the cache instead of being billed at the full input rate.
 pub fn build_body(req: &TurnRequest<'_>) -> Value {
     let mut body = json!({
         "model": req.model,
@@ -99,11 +105,32 @@ pub fn build_body(req: &TurnRequest<'_>) -> Value {
         "messages": to_messages(req.messages),
         "stream": true,
     });
+    // Prompt caching: every round of a turn re-sends the same tools + system prompt (~15k tokens), and a later turn
+    // re-sends the whole history. Breakpoints let the provider reuse those prefixes instead of billing them at the full
+    // input rate (cache read is a fraction of it; writes cost a bit more, so this pays off from the second round on).
+    // Three of the four allowed breakpoints: end of tools, end of system (covers tools + system), end of messages.
     if !req.system.trim().is_empty() {
-        body["system"] = json!(req.system);
+        body["system"] = json!([{
+            "type": "text",
+            "text": req.system,
+            "cache_control": cache_breakpoint(),
+        }]);
     }
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(req.tools.iter().map(|t| t.to_anthropic()).collect());
+        let mut tools: Vec<Value> = req.tools.iter().map(|t| t.to_anthropic()).collect();
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = cache_breakpoint();
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if let Some(last) = body["messages"]
+        .as_array_mut()
+        .and_then(|a| a.last_mut())
+        .and_then(|m| m.get_mut("content"))
+        .and_then(|c| c.as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+    {
+        last["cache_control"] = cache_breakpoint();
     }
     body
 }
@@ -199,13 +226,24 @@ impl AnthropicStreamState {
                 return Err(AiError::Stream(msg));
             }
             "message_start" => {
-                if let Some(u) = value
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(|v| v.as_u64())
-                {
-                    self.usage.input_tokens = u;
+                if let Some(u) = value.get("message").and_then(|m| m.get("usage")) {
+                    // Anthropic splits input into three counters: uncached `input_tokens`, `cache_creation_input_tokens`
+                    // and `cache_read_input_tokens`. `Usage.input_tokens` is the total of all three, the other two are
+                    // kept so cache effectiveness is observable instead of guessing from the bill.
+                    let plain = u.get("input_tokens").and_then(|v| v.as_u64());
+                    let read = u
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let write = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if plain.is_some() || read > 0 || write > 0 {
+                        self.usage.input_tokens = plain.unwrap_or(0) + read + write;
+                        self.usage.cache_read_tokens = read;
+                        self.usage.cache_write_tokens = write;
+                    }
                 }
             }
             "message_delta" => {
@@ -330,7 +368,8 @@ mod tests {
             temperature: 0.3,
         };
         let body = build_body(&req);
-        assert_eq!(body["system"], "You are a test assistant");
+        assert_eq!(body["system"][0]["type"], "text");
+        assert_eq!(body["system"][0]["text"], "You are a test assistant");
         assert_eq!(body["tools"][0]["name"], "create_scenario");
         assert!(body["tools"][0].get("input_schema").is_some());
         assert_eq!(body["messages"][0]["role"], "user");
@@ -439,6 +478,65 @@ mod tests {
         assert_eq!(end.stop_reason.normalized(), StopReason::ToolUse);
         assert_eq!(end.usage.input_tokens, 20);
         assert_eq!(end.usage.output_tokens, 42);
+    }
+
+    /// Prompt caching: breakpoints sit on the last tool, the system block and the last message block, so the
+    /// tools+system prefix and the growing history are reused by the following rounds of the same turn.
+    #[test]
+    fn build_body_marks_cache_breakpoints_on_tools_system_and_last_message() {
+        let msgs = vec![
+            ChatMessage::user("edit the login request"),
+            ChatMessage::tool_result("t1", "get_request", "ok", true),
+        ];
+        let req = TurnRequest {
+            model: "claude-sonnet-5",
+            system: "sys",
+            messages: &msgs,
+            tools: &[spec(), spec()],
+            max_tokens: 4096,
+            temperature: 0.2,
+        };
+        let body = build_body(&req);
+        let bc = json!({ "type": "ephemeral" });
+        assert_eq!(body["system"][0]["cache_control"], bc);
+        assert_eq!(
+            body["tools"][0].get("cache_control"),
+            None,
+            "only the last tool carries it"
+        );
+        assert_eq!(body["tools"][1]["cache_control"], bc);
+        let last_msg = body["messages"].as_array().unwrap().last().unwrap();
+        let last_block = last_msg["content"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_block["cache_control"], bc);
+        // Only the breakpoint blocks carry the field; earlier blocks stay untouched
+        assert_eq!(body["messages"][0]["content"][0].get("cache_control"), None);
+    }
+
+    /// Anthropic reports uncached input, cache writes and cache reads as three counters: the total input is their sum,
+    /// and the cached part is kept so cache effectiveness can be observed.
+    #[test]
+    fn parses_cache_counters_from_message_start() {
+        let mut st = AnthropicStreamState::default();
+        st.apply(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":11890,"cache_read_input_tokens":0}}}"#,
+        )
+        .unwrap();
+        st.apply(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}"#)
+            .unwrap();
+        let end = st.finish();
+        assert_eq!(end.usage.input_tokens, 11902);
+        assert_eq!(end.usage.cache_write_tokens, 11890);
+        assert_eq!(end.usage.cache_read_tokens, 0);
+
+        let mut st = AnthropicStreamState::default();
+        st.apply(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_creation_input_tokens":11890,"cache_read_input_tokens":15,"output_tokens":1}}}"#,
+        )
+        .unwrap();
+        let end = st.finish();
+        assert_eq!(end.usage.input_tokens, 12 + 11890 + 15);
+        assert_eq!(end.usage.cache_read_tokens, 15);
+        assert_eq!(end.usage.cache_hit_percent(), 0, "15 / 11917 rounds to 0%");
     }
 
     #[test]

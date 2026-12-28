@@ -45,6 +45,13 @@ export function ContextUsage({ usage, lastUsage }: ContextUsageProps) {
           formatTokens(lastUsage.outputTokens),
         )
       : "",
+    lastUsage && (lastUsage.cacheReadTokens ?? 0) > 0
+      ? format(
+          "ai.context.cache",
+          formatTokens(lastUsage.cacheReadTokens ?? 0),
+          formatTokens(lastUsage.cacheWriteTokens ?? 0),
+        )
+      : "",
   ]
     .filter(Boolean)
     .join(" · ");

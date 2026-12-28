@@ -132,12 +132,21 @@ impl ChatMessage {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
-    /// Input tokens.
+    /// Total input tokens sent to the model, **including** the cache-served and cache-written parts below.
     #[serde(default)]
     pub input_tokens: u64,
     /// Output tokens.
     #[serde(default)]
     pub output_tokens: u64,
+    /// Part of `input_tokens` served from the provider's prompt cache (billed at a fraction of the normal input rate).
+    ///
+    /// Anthropic reports it as `cache_read_input_tokens`; OpenAI-shaped APIs report it as
+    /// `prompt_tokens_details.cached_tokens` (DeepSeek: `prompt_cache_hit_tokens`).
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Part of `input_tokens` written to the prompt cache on this call (Anthropic `cache_creation_input_tokens`).
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 impl Usage {
@@ -145,11 +154,21 @@ impl Usage {
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
     }
 
-    /// Total tokens.
+    /// Total tokens (input + output). Cache-served input is already inside `input_tokens`.
     pub fn total(&self) -> u64 {
         self.input_tokens + self.output_tokens
+    }
+
+    /// Share of the input that was served from the prompt cache (0..=100); 0 when nothing was cached.
+    pub fn cache_hit_percent(&self) -> u64 {
+        if self.input_tokens == 0 {
+            return 0;
+        }
+        (self.cache_read_tokens.saturating_mul(100) / self.input_tokens).min(100)
     }
 }
 
@@ -247,12 +266,24 @@ mod tests {
         total.add(Usage {
             input_tokens: 10,
             output_tokens: 5,
+            ..Usage::default()
         });
         total.add(Usage {
             input_tokens: 1,
             output_tokens: 2,
+            ..Usage::default()
         });
         assert_eq!(total.total(), 18);
+        // Cache counters accumulate too, and the ratio is computed against the total input
+        let mut cached = Usage::default();
+        cached.add(Usage {
+            input_tokens: 120,
+            output_tokens: 10,
+            cache_read_tokens: 90,
+            cache_write_tokens: 30,
+        });
+        assert_eq!(cached.total(), 130);
+        assert_eq!(cached.cache_hit_percent(), 75);
     }
 
     #[test]
