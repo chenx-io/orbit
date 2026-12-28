@@ -201,7 +201,11 @@ export type AiProposalAction =
   /** Create / update a script library item (omitting `templateId` = create) */
   | { type: "saveActionTemplate"; templateId?: string | null }
   /** Delete a script library item (requests referencing it become dangling references) */
-  | { type: "deleteActionTemplate"; templateId: string };
+  | { type: "deleteActionTemplate"; templateId: string }
+  | { type: "deleteRequest"; requestId: string }
+  | { type: "deleteScenario"; scenarioId: string }
+  | { type: "deleteSuite"; suiteId: string }
+  | { type: "deleteDataSet"; dataSetId: string };
 
 /** A persisted change proposal */
 export interface AiProposal {

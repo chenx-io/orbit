@@ -1113,6 +1113,10 @@ const en: Record<string, string> = {
   "ai.action.updateEnvironment": "Update environment",
   "ai.action.saveActionTemplate": "Save library item",
   "ai.action.deleteActionTemplate": "Delete library item",
+  "ai.action.deleteRequest": "Delete request",
+  "ai.action.deleteScenario": "Delete scenario",
+  "ai.action.deleteSuite": "Delete test suite",
+  "ai.action.deleteDataSet": "Delete data set",
 
   "ai.proposal.applied": "Applied",
   "ai.proposal.revert": "Revert",
@@ -1155,6 +1159,10 @@ const en: Record<string, string> = {
   "ai.tool.update_data_set": "Update data set",
   "ai.tool.create_environment": "Create environment",
   "ai.tool.update_environment": "Update environment",
+  "ai.tool.delete_request": "Delete request",
+  "ai.tool.delete_scenario": "Delete scenario",
+  "ai.tool.delete_suite": "Delete suite",
+  "ai.tool.delete_data_set": "Delete data set",
   "ai.tool.run_request": "Run request",
   "ai.tool.run_scenario": "Run scenario",
   "ai.tool.run_suite": "Run test suite",
@@ -1307,6 +1315,10 @@ const en: Record<string, string> = {
   "ai.context.preActions":
     "{0} pre-actions (plus the built-in interpolation node)",
   "ai.context.postActions": "{0} post-actions",
+  "ai.context.model": "Data model · {0} fields",
+  "ai.context.scenario": "Automation scenario · {0} steps",
+  "ai.context.suite": "Test suite · {0} member scenarios",
+  "ai.context.loadTest": "Load test config: {0}",
 
   // ── Data-layer default names (resolved by createRequest / createModel etc., not UI labels) ──
   "request.new": "New request",

@@ -92,6 +92,26 @@ pub enum ProposalAction {
         /// Target dataset id.
         data_set_id: String,
     },
+    /// Delete an HTTP request (and its node in the collection tree).
+    DeleteRequest {
+        /// Target request id.
+        request_id: String,
+    },
+    /// Delete an automation scenario.
+    DeleteScenario {
+        /// Target scenario id.
+        scenario_id: String,
+    },
+    /// Delete a test suite (its member scenarios are untouched).
+    DeleteSuite {
+        /// Target suite id.
+        suite_id: String,
+    },
+    /// Delete a CSV dataset (refused while scenarios still bind it).
+    DeleteDataSet {
+        /// Target dataset id.
+        data_set_id: String,
+    },
     /// Add / update an action-library entry (`template_id` is `None` = create new).
     SaveActionTemplate {
         /// Target entry id (`None` = create new).

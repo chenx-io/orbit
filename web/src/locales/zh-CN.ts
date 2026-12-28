@@ -1126,6 +1126,10 @@ const zh: Record<string, string> = {
   "ai.action.updateEnvironment": "修改环境",
   "ai.action.saveActionTemplate": "保存脚本库项",
   "ai.action.deleteActionTemplate": "删除脚本库项",
+  "ai.action.deleteRequest": "删除接口",
+  "ai.action.deleteScenario": "删除用例",
+  "ai.action.deleteSuite": "删除测试套件",
+  "ai.action.deleteDataSet": "删除数据集",
 
   "ai.proposal.applied": "已应用",
   "ai.proposal.revert": "撤销",
@@ -1168,6 +1172,10 @@ const zh: Record<string, string> = {
   "ai.tool.update_data_set": "修改数据集",
   "ai.tool.create_environment": "新建环境",
   "ai.tool.update_environment": "修改环境",
+  "ai.tool.delete_request": "删除接口",
+  "ai.tool.delete_scenario": "删除用例",
+  "ai.tool.delete_suite": "删除测试套件",
+  "ai.tool.delete_data_set": "删除数据集",
   "ai.tool.run_request": "运行接口",
   "ai.tool.run_scenario": "运行用例",
   "ai.tool.run_suite": "运行测试套件",
@@ -1312,6 +1320,10 @@ const zh: Record<string, string> = {
   "ai.ref.truncated": "{0}（已截断）",
   "ai.context.preActions": "前置动作 {0} 个（另有内置插值节点）",
   "ai.context.postActions": "后置动作 {0} 个",
+  "ai.context.model": "数据模型 · {0} 个字段",
+  "ai.context.scenario": "自动化用例 · {0} 步",
+  "ai.context.suite": "测试套件 · {0} 个成员用例",
+  "ai.context.loadTest": "压测配置：{0}",
 
   // ── 数据层默认名称（由 createRequest / createModel 等取词，非 UI 标签）──
   "request.new": "新建请求",

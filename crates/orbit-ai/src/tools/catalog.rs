@@ -44,6 +44,10 @@ pub const WRITE_TOOLS: &[&str] = &[
     "update_data_set",
     "create_environment",
     "update_environment",
+    "delete_request",
+    "delete_scenario",
+    "delete_suite",
+    "delete_data_set",
 ];
 
 /// Execute tools (always require confirmation; load tests also confirm the parameter caps).
@@ -515,6 +519,46 @@ Example: {\"variables\":{\"baseUrl\":\"https://staging2.example.com\"}} or {\"se
                 &["environmentId", "patch"],
             ),
         },
+        ToolSpec {
+            name: "delete_request".into(),
+            kind: ToolKind::Write,
+            description: "Delete an **HTTP** request and remove its node from the collection tree. \
+Refused while any scenario step still references the request (update those scenarios first). Non-HTTP requests are read-only for the assistant. \
+The change card can revert this deletion (restores the request and its tree node). Always confirm the exact target with the user first.".into(),
+            parameters: object_schema(
+                json!({ "requestId": string_prop("request id (from list_requests / get_request)") }),
+                &["requestId"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_scenario".into(),
+            kind: ToolKind::Write,
+            description: "Delete an automation scenario. Refused while a test suite still lists it as a member (update the suite first). \
+Run reports stay untouched. The change card can revert this deletion.".into(),
+            parameters: object_schema(
+                json!({ "scenarioId": string_prop("scenario id (from list_scenarios)") }),
+                &["scenarioId"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_suite".into(),
+            kind: ToolKind::Write,
+            description: "Delete a test suite (its member scenarios are untouched). The change card can revert this deletion.".into(),
+            parameters: object_schema(
+                json!({ "suiteId": string_prop("suite id (from list_scenarios)") }),
+                &["suiteId"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_data_set".into(),
+            kind: ToolKind::Write,
+            description: "Delete a CSV data set. Refused while scenarios still enable data-driven mode with it (unbind them first). \
+The change card can revert this deletion.".into(),
+            parameters: object_schema(
+                json!({ "dataSetId": string_prop("data set id (from list_scenarios)") }),
+                &["dataSetId"],
+            ),
+        },
         // ─── execute (confirm each time) ───
         ToolSpec {
             name: "run_request".into(),
@@ -533,9 +577,11 @@ and returns status code, duration, response body summary and assertion results. 
             name: "run_scenario".into(),
             kind: ToolKind::Execute,
             description: "Run one automation scenario and return step results and the pass rate. \
-`environmentId` overrides the scenario's own environment for this run. Note: data-driven rows (`useDataSet` / `dataSetId`) \
-are **not** expanded by this run - it executes the scenario steps once with the environment variables; mention this to the user \
-when the scenario is data-driven.".into(),
+`environmentId` overrides the scenario's own environment for this run. \
+When the scenario is data-driven (`useDataSet` + `dataSetId`) every CSV row is executed like the Automation module does \
+(row variables override the environment, `iterations` repeats per row, `onError` decides stop / continue / next-loop); \
+the result then reports passed/failed rows and which row numbers failed. At most 50 row runs are allowed per call \
+(rows x iterations); a larger run is rejected - ask the user to lower `iterations` or run it in the Automation module.".into(),
             parameters: object_schema(
                 json!({
                     "scenarioId": string_prop("scenario id"),
@@ -563,14 +609,42 @@ aggregated into one pass/fail summary. `environmentId` overrides the suite envir
             kind: ToolKind::Execute,
             description: "Start a load test against an HTTP request (it generates real load and requires user confirmation first). \
 Returns average/P95/P99 latency, RPS, error rate and the threshold results. \
-Caps enforced by the product: `vus` is clamped to 1-100 and `durationSec` to 1-120 (the result reports `applied` and `clamped` when \
-the requested values were reduced - say so when reporting back).".into(),
+Three executors (`executor`, default `constant-vus`): \
+- `constant-vus`: `vus` + `durationSec` (+ optional `rampUpSec`); \
+- `ramping-vus`: `startVus`, optional `maxVus`, `stages: [{target, durationSec, ramp? gradual|instant|jmeter, rampUpSec?}]` \
+  (each stage ramps to its target then holds; total stage duration must stay within the cap); \
+- `constant-arrival-rate`: `rate` (requests per second) + `durationSec` (+ `rampUpSec`, `vus` = pre-allocated VU pool). \
+Caps enforced by the product: every VU count / stage target is clamped to 0-100, `rate` to 1-500, `durationSec` to 1-120 \
+(a schedule whose total exceeds 120s is rejected). The result reports `applied` and `clamped` when values were reduced - say so when reporting back.".into(),
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id under load test"),
-                    "vus": number_prop("virtual users (1-100; values above are clamped)"),
-                    "durationSec": number_prop("duration in seconds (1-120; values above are clamped)"),
+                    "executor": {
+                        "type": "string",
+                        "description": "load model: constant-vus (default) / ramping-vus / constant-arrival-rate",
+                        "enum": ["constant-vus", "ramping-vus", "constant-arrival-rate"],
+                    },
+                    "vus": number_prop("constant-vus: virtual users (1-100, clamped); constant-arrival-rate: pre-allocated VUs (1-100, clamped)"),
+                    "durationSec": number_prop("duration in seconds (1-120; clamped)"),
                     "rampUpSec": number_prop("ramp-up time in seconds (optional)"),
+                    "rate": number_prop("constant-arrival-rate: requests per second (1-500, clamped)"),
+                    "startVus": number_prop("ramping-vus: starting VU count (default 0)"),
+                    "maxVus": number_prop("ramping-vus: maximum VU cap (0 or omitted = no extra cap; values above 100 are clamped)"),
+                    "stages": {
+                        "type": "array",
+                        "description": "ramping-vus stages (required for that executor; combined duration must be <= 120s)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": { "type": "number", "description": "target VU count for the stage (0-100)" },
+                                "durationSec": { "type": "number", "description": "stage duration in seconds" },
+                                "ramp": { "type": "string", "enum": ["gradual", "instant", "jmeter"] },
+                                "rampUpSec": { "type": "number", "description": "jmeter ramp: time to reach target (<= durationSec)" },
+                            },
+                            "required": ["target", "durationSec"],
+                            "additionalProperties": false,
+                        },
+                    },
                     "thresholds": {
                         "type": "array",
                         "description": "pass/fail gates (optional). Either an expression string in engine syntax, e.g. \
@@ -594,7 +668,7 @@ errorRate (ratio 0-1), requests (count); ops: lt/lte/gt/gte.",
                         }
                     },
                 }),
-                &["requestId", "vus", "durationSec"],
+                &["requestId"],
             ),
         },
         // ─── plan (Plan mode only) ───
@@ -849,7 +923,14 @@ mod tests {
         assert_eq!(get.parameters["required"][0], "requestId");
         let run = tools.iter().find(|t| t.name == "run_load_test").unwrap();
         let required = run.parameters["required"].as_array().unwrap();
-        assert_eq!(required.len(), 3);
+        assert_eq!(
+            required
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["requestId"],
+            "executor-specific parameters are optional; only the request is always required"
+        );
     }
 
     /// The follow-up tools for suites / data sets and the load-test contract must stay discoverable and honest:
@@ -879,7 +960,36 @@ mod tests {
             "list_scenarios must expose data sets so ids can be discovered"
         );
         let run_scenario = tools.iter().find(|t| t.name == "run_scenario").unwrap();
-        assert!(run_scenario.description.contains("not"));
+        assert!(
+            run_scenario.description.contains("every CSV row"),
+            "run_scenario must state that data-driven rows are executed: {}",
+            run_scenario.description
+        );
+    }
+
+    #[test]
+    fn delete_tools_and_load_executors_are_exposed() {
+        for name in [
+            "delete_request",
+            "delete_scenario",
+            "delete_suite",
+            "delete_data_set",
+        ] {
+            assert_eq!(kind_of(name), Some(ToolKind::Write), "missing {name}");
+        }
+        let tools = all_tools();
+        let load = tools.iter().find(|t| t.name == "run_load_test").unwrap();
+        let executors = load.parameters["properties"]["executor"]["enum"]
+            .as_array()
+            .expect("executor enum");
+        for name in ["constant-vus", "ramping-vus", "constant-arrival-rate"] {
+            assert!(
+                executors.iter().any(|v| v.as_str() == Some(name)),
+                "runner must advertise {name}"
+            );
+        }
+        assert!(load.parameters["properties"]["stages"].is_object());
+        assert!(load.description.contains("120s"));
     }
 
     #[test]

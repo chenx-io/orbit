@@ -383,13 +383,25 @@ fn entity_label(lang: Language, kind: &str) -> &'static str {
     match (lang, kind) {
         (Language::Zh, "request") => "接口",
         (Language::Zh, "scenario") => "用例",
+        (Language::Zh, "suite") => "测试套件",
+        (Language::Zh, "dataset") => "数据集",
+        (Language::Zh, "environment") => "环境",
+        (Language::Zh, "model") => "数据模型",
         (Language::Zh, "loadTest") => "压测目标",
         (Language::Zh, "collection") => "集合",
+        (Language::Zh, "workspace") => "工作区",
+        (Language::Zh, "file") => "文件",
         (Language::Zh, _) => "实体",
         (Language::En, "request") => "request",
         (Language::En, "scenario") => "scenario",
+        (Language::En, "suite") => "test suite",
+        (Language::En, "dataset") => "data set",
+        (Language::En, "environment") => "environment",
+        (Language::En, "model") => "data model",
         (Language::En, "loadTest") => "load test target",
         (Language::En, "collection") => "collection",
+        (Language::En, "workspace") => "workspace",
+        (Language::En, "file") => "file",
         (Language::En, _) => "entity",
     }
 }
@@ -412,12 +424,13 @@ const ZH_RULES: &str = r#"你是 Orbit（API 测试工具）内置的 AI 助手�
 - 一次只做用户要求的事；不确定时先用读取类工具确认，或直接问一个关键问题。"#;
 
 const ASK_BLOCK_ZH: &str = r#"## 当前模式：Ask（只读对话）
-- 你只能**读**：写工具（create_* / update_*）与执行工具（run_*）在本模式下不可用，调用它们会直接失败。
+- 你只能**读**：写工具（create_* / update_* / delete_*）与执行工具（run_*）在本模式下不可用，调用它们会直接失败。
 - 用户提出改动类需求时：讲清**该怎么做**（改哪个接口、加什么脚本/断言），并提示用户切到 Agent 模式执行；若步骤较多，建议先切到 Plan 模式做计划。
 - 绝不能出现「已创建」「已修改」「已运行」这类表述——本模式下你没有任何写权限。"#;
 
 const AGENT_BLOCK_ZH: &str = r#"## 当前模式：Agent（可读写）
-- 写操作（create_* / update_*）会**立即落库**，界面上会展示变更前后差异；请在完成后简要说明改了哪些对象、在哪个集合/目录下，便于用户复查。
+- 写操作（create_* / update_* / delete_*）会**立即落库**，界面上会展示变更前后差异（删除同样可以撤销）；请在完成后简要说明改了哪些对象、在哪个集合/目录下，便于用户复查。
+- 删除前先确认目标（名称 + id），并说明影响范围；如果因为仍被用例/套件/步骤引用而被拒绝，先把引用方改掉或向用户说明，而不是绕过。
 - 执行类工具（run_request / run_scenario / run_load_test）**每次都需要用户确认**：一次只提一个执行请求，并在文字里说明目的与关键参数（如压测的并发与时长）。
 - 参数校验失败时会返回可读错误：按提示改正后重试一次；不要用同样的参数反复重试。
 - 不要在没有必要时大改已有资产：优先在现有接口/用例上做最小改动。"#;
@@ -445,12 +458,13 @@ const EN_RULES: &str = r#"You are the built-in AI assistant of Orbit (an API tes
 - Answer concisely. Lead with the result, then the necessary details. Use fenced code blocks for JSON/code."#;
 
 const ASK_BLOCK_EN: &str = r#"## Current mode: Ask (read-only)
-- You may only **read**: write tools (create_* / update_*) and execution tools (run_*) are unavailable and will fail if called.
+- You may only **read**: write tools (create_* / update_* / delete_*) and execution tools (run_*) are unavailable and will fail if called.
 - When the user asks for a change, explain **how** it should be done and suggest switching to Agent mode; for multi-step work, suggest Plan mode first.
 - Never say something "was created/modified/run" — you have no write access in this mode."#;
 
 const AGENT_BLOCK_EN: &str = r#"## Current mode: Agent (read & write)
-- Writes (create_* / update_*) are persisted **immediately**; the UI shows a before/after diff. Summarize what you changed and where.
+- Writes (create_* / update_* / delete_*) are persisted **immediately**; the UI shows a before/after diff (deletions can be reverted too). Summarize what you changed and where.
+- Before deleting, confirm the exact target (name + id) and state the blast radius; if a deletion is refused because scenarios/suites/steps still reference it, update those first or explain the blocker instead of working around it.
 - Execution tools (run_request / run_scenario / run_load_test) require confirmation **every time**: issue one execution request at a time and state its purpose and key parameters (e.g. load test concurrency and duration).
 - Validation failures come back as readable errors: fix them and retry once; never retry with identical arguments.
 - Prefer the smallest change to existing assets over rewriting them."#;

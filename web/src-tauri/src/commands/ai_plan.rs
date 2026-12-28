@@ -376,11 +376,132 @@ pub fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+/// Parse CSV text (RFC4180 subset: BOM, CRLF/CR, quoted fields, `""` escapes, commas / newlines inside quotes).
+///
+/// The first non-empty record is the header, blank trailing lines and all-blank data rows are dropped, empty header
+/// cells fall back to `col{n}` — the same rules as `web/src/lib/csv.ts`, so a row run by the assistant covers exactly
+/// the values the Automation module would inject.
+pub fn parse_csv_rows(csv: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let src = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut saw_content = false;
+    let mut chars = src.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if field.is_empty() => {
+                in_quotes = true;
+                saw_content = true;
+            }
+            ',' => {
+                row.push(std::mem::take(&mut field));
+                saw_content = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+                saw_content = true;
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+                saw_content = true;
+            }
+            other => {
+                field.push(other);
+                saw_content = true;
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    while rows
+        .last()
+        .is_some_and(|r| r.iter().all(|v| v.trim().is_empty()))
+    {
+        rows.pop();
+    }
+    if !saw_content || rows.is_empty() {
+        return Err("the CSV is empty".into());
+    }
+    let columns: Vec<String> = rows[0]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let t = c.trim();
+            if t.is_empty() {
+                format!("col{}", i + 1)
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    let data_rows: Vec<Vec<String>> = rows
+        .iter()
+        .skip(1)
+        .filter(|r| r.iter().any(|v| !v.trim().is_empty()))
+        .map(|r| {
+            (0..columns.len())
+                .map(|i| r.get(i).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    if data_rows.is_empty() {
+        return Err("the CSV has a header row but no data rows".into());
+    }
+    Ok((columns, data_rows))
+}
+
+/// Map one CSV row onto the header columns (the variable dictionary injected for that row).
+pub fn csv_row_vars(columns: &[String], row: &[String]) -> HashMap<String, String> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.clone(), row.get(i).cloned().unwrap_or_default()))
+        .collect()
+}
+
 /// Build a sequential-execution plan YAML from a case (isomorphic to the frontend `buildScenarioYaml`).
 pub fn build_scenario_plan_yaml(
     scenario: &Scenario,
     requests: &HashMap<String, ApiRequest>,
     extra_vars: &HashMap<String, String>,
+) -> Result<String, String> {
+    build_scenario_plan_yaml_with_iterations(
+        scenario,
+        requests,
+        extra_vars,
+        scenario.iterations.unwrap_or(1).max(1),
+    )
+}
+
+/// Same as [`build_scenario_plan_yaml`], with the loop count supplied by the caller (data-driven runs execute one
+/// row per plan and loop the row outside the engine, matching the Automation module).
+pub fn build_scenario_plan_yaml_with_iterations(
+    scenario: &Scenario,
+    requests: &HashMap<String, ApiRequest>,
+    extra_vars: &HashMap<String, String>,
+    iterations: u32,
 ) -> Result<String, String> {
     let mut steps = Vec::new();
     for s in &scenario.steps {
@@ -395,7 +516,7 @@ pub fn build_scenario_plan_yaml(
         "name": scenario.name,
         "scenarios": [{
             "name": scenario.name,
-            "executor": { "type": "sequential", "iterations": scenario.iterations.unwrap_or(1).max(1) },
+            "executor": { "type": "sequential", "iterations": iterations.max(1) },
             "on_error": match scenario.on_error.as_deref() { Some("continue") => "continue", _ => "stop" },
             "steps": steps,
         }]
@@ -489,29 +610,340 @@ pub fn normalize_thresholds(value: Option<&Value>) -> Result<Vec<String>, String
     Ok(out)
 }
 
-/// Build a load-test plan YAML from a single HTTP request (isomorphic to the frontend `buildLoadYaml`, constant concurrency).
+/// Executor model of an AI-run load test (already clamped to the product caps by [`normalize_load_model`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoadModel {
+    ConstantVus {
+        vus: u32,
+        duration_secs: u64,
+        ramp_up_secs: u64,
+    },
+    RampingVus {
+        start_vus: u32,
+        max_vus: u32,
+        stages: Vec<LoadStage>,
+    },
+    ConstantArrivalRate {
+        rate: u32,
+        duration_secs: u64,
+        ramp_up_secs: u64,
+        pre_allocated_vus: u32,
+    },
+}
+
+/// One ramping stage (seconds-based; rendered to engine duration text in the plan YAML).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadStage {
+    pub target: u32,
+    pub duration_secs: u64,
+    /// `gradual` (default) / `instant` / `jmeter`
+    pub ramp: String,
+    pub ramp_up_secs: Option<u64>,
+}
+
+fn int_arg(args: &Value, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                return Ok(Some(n));
+            }
+            match v.as_f64() {
+                Some(f) if f >= 0.0 && f.fract() == 0.0 && f <= u32::MAX as f64 => {
+                    Ok(Some(f as u64))
+                }
+                _ => Err(format!("`{key}` must be a non-negative integer")),
+            }
+        }
+    }
+}
+
+/// Read and clamp the load-test model arguments of `run_load_test`.
+///
+/// Returns the normalized model and the `applied` descriptor (which mirrors what the result reports back to the user).
+/// Clamping rules (same caps the product enforces on AI-run load tests):
+/// - every VU count (and ramp stage target) is clamped to `0..=MAX_AI_VUS`;
+/// - arrival rate is clamped to `1..=MAX_AI_RATE`;
+/// - each duration is clamped to `1..=MAX_AI_DURATION_SECS`, but a ramping schedule whose **total** stage duration
+///   exceeds the cap is rejected instead of silently reshaped.
+pub fn normalize_load_model(args: &Value) -> Result<(LoadModel, Value), String> {
+    let max_vus_cap = crate::commands::ai_host::MAX_AI_VUS;
+    let duration_cap = crate::commands::ai_host::MAX_AI_DURATION_SECS;
+    let rate_cap = crate::commands::ai_host::MAX_AI_RATE;
+    let executor = args
+        .get("executor")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "constant-vus".into());
+    match executor.as_str() {
+        "constant-vus" => {
+            let req_vus = int_arg(args, "vus")?.unwrap_or(1);
+            let req_duration = int_arg(args, "durationSec")?.unwrap_or(10);
+            let req_ramp = int_arg(args, "rampUpSec")?.unwrap_or(0);
+            let vus = (req_vus.min(u64::from(u32::MAX)) as u32).clamp(1, max_vus_cap);
+            let duration = req_duration.clamp(1, duration_cap);
+            let ramp = req_ramp.min(duration);
+            let clamped = u64::from(vus) != req_vus || duration != req_duration || ramp != req_ramp;
+            let model = LoadModel::ConstantVus {
+                vus,
+                duration_secs: duration,
+                ramp_up_secs: ramp,
+            };
+            let applied = json!({
+                "executor": "constant-vus",
+                "vus": vus,
+                "durationSec": duration,
+                "rampUpSec": ramp,
+                "requestedVus": req_vus,
+                "requestedDurationSec": req_duration,
+                "requestedRampUpSec": req_ramp,
+                "clamped": clamped,
+            });
+            Ok((model, applied))
+        }
+        "ramping-vus" => {
+            let req_start = int_arg(args, "startVus")?.unwrap_or(0);
+            let start_vus = (req_start.min(u64::from(u32::MAX)) as u32).clamp(0, max_vus_cap);
+            let req_max = int_arg(args, "maxVus")?.unwrap_or(0);
+            // 0 = no cap; anything above the product cap is capped down to it
+            let max_vus = if req_max > u64::from(max_vus_cap) {
+                max_vus_cap
+            } else {
+                req_max as u32
+            };
+            let raw_stages = args
+                .get("stages")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    "executor `ramping-vus` requires a `stages` array, e.g. \
+                     \"stages\": [{\"target\": 10, \"durationSec\": 30}]"
+                        .to_string()
+                })?;
+            if raw_stages.is_empty() {
+                return Err("`stages` must contain at least one stage".into());
+            }
+            if raw_stages.len() > 20 {
+                return Err("at most 20 stages are allowed in one AI-run load test".into());
+            }
+            let mut stages: Vec<LoadStage> = Vec::new();
+            let mut applied_stages: Vec<Value> = Vec::new();
+            let mut requested_stages: Vec<Value> = Vec::new();
+            let mut total_requested: u64 = 0;
+            let mut total: u64 = 0;
+            let mut clamped = u64::from(start_vus) != req_start || u64::from(max_vus) != req_max;
+            let mut req_peak = req_start;
+            for (i, s) in raw_stages.iter().enumerate() {
+                let n = i + 1;
+                let req_target = int_arg(s, "target")?
+                    .ok_or_else(|| format!("stage {n} is missing `target` (target VU count)"))?;
+                let req_dur = int_arg(s, "durationSec")?
+                    .ok_or_else(|| format!("stage {n} is missing `durationSec`"))?;
+                let target = (req_target.min(u64::from(u32::MAX)) as u32).clamp(0, max_vus_cap);
+                let dur = req_dur.clamp(1, duration_cap);
+                let ramp = s
+                    .get("ramp")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("gradual")
+                    .to_string();
+                if !matches!(ramp.as_str(), "gradual" | "instant" | "jmeter") {
+                    return Err(format!(
+                        "stage {n} has unsupported ramp `{ramp}` (use gradual / instant / jmeter)"
+                    ));
+                }
+                let req_ramp = int_arg(s, "rampUpSec")?.unwrap_or(0);
+                let ramp_up = if ramp == "jmeter" {
+                    let up = req_ramp.min(dur);
+                    if up != req_ramp {
+                        clamped = true;
+                    }
+                    Some(up)
+                } else {
+                    None
+                };
+                if u64::from(target) != req_target || dur != req_dur {
+                    clamped = true;
+                }
+                total_requested += req_dur;
+                total += dur;
+                req_peak = req_peak.max(req_target);
+                stages.push(LoadStage {
+                    target,
+                    duration_secs: dur,
+                    ramp: ramp.clone(),
+                    ramp_up_secs: ramp_up,
+                });
+                let mut applied_stage = json!({
+                    "target": target,
+                    "durationSec": dur,
+                    "ramp": ramp,
+                });
+                if let Some(up) = ramp_up {
+                    applied_stage["rampUpSec"] = json!(up);
+                }
+                applied_stages.push(applied_stage);
+                requested_stages.push(json!({
+                    "target": req_target,
+                    "durationSec": req_dur,
+                    "ramp": ramp,
+                    "rampUpSec": req_ramp,
+                }));
+            }
+            if total_requested > duration_cap || total > duration_cap {
+                return Err(format!(
+                    "the ramping schedule totals {total_requested}s, above the {duration_cap}s cap for an AI-run load test; \
+                     shorten the stages or run this schedule in the Load module"
+                ));
+            }
+            let effective_peak = if max_vus > 0 {
+                stages
+                    .iter()
+                    .map(|s| s.target.min(max_vus))
+                    .fold(start_vus.min(max_vus), u32::max)
+            } else {
+                stages
+                    .iter()
+                    .map(|s| s.target)
+                    .fold(start_vus, u32::max)
+            };
+            if u64::from(effective_peak) != req_peak {
+                clamped = true;
+            }
+            let applied = json!({
+                "executor": "ramping-vus",
+                "startVus": start_vus,
+                "requestedStartVus": req_start,
+                "maxVus": max_vus,
+                "requestedMaxVus": req_max,
+                "vus": effective_peak,
+                "requestedVus": req_peak,
+                "durationSec": total,
+                "requestedDurationSec": total_requested,
+                "rampUpSec": 0,
+                "requestedRampUpSec": 0,
+                "stages": applied_stages,
+                "requestedStages": requested_stages,
+                "clamped": clamped,
+            });
+            Ok((
+                LoadModel::RampingVus {
+                    start_vus,
+                    max_vus,
+                    stages,
+                },
+                applied,
+            ))
+        }
+        "constant-arrival-rate" => {
+            let req_rate = int_arg(args, "rate")?.unwrap_or(10);
+            let req_duration = int_arg(args, "durationSec")?.unwrap_or(10);
+            let req_ramp = int_arg(args, "rampUpSec")?.unwrap_or(0);
+            // `vus` doubles as the pre-allocated VU pool for this open model
+            let req_vus = int_arg(args, "vus")?.unwrap_or(10);
+            let rate = (req_rate.min(u64::from(u32::MAX)) as u32).clamp(1, rate_cap);
+            let duration = req_duration.clamp(1, duration_cap);
+            let ramp = req_ramp.min(duration);
+            let pre_allocated_vus =
+                (req_vus.min(u64::from(u32::MAX)) as u32).clamp(1, max_vus_cap);
+            let clamped = u64::from(rate) != req_rate
+                || duration != req_duration
+                || ramp != req_ramp
+                || u64::from(pre_allocated_vus) != req_vus;
+            let applied = json!({
+                "executor": "constant-arrival-rate",
+                "vus": pre_allocated_vus,
+                "requestedVus": req_vus,
+                "rate": rate,
+                "requestedRate": req_rate,
+                "durationSec": duration,
+                "requestedDurationSec": req_duration,
+                "rampUpSec": ramp,
+                "requestedRampUpSec": req_ramp,
+                "clamped": clamped,
+            });
+            Ok((
+                LoadModel::ConstantArrivalRate {
+                    rate,
+                    duration_secs: duration,
+                    ramp_up_secs: ramp,
+                    pre_allocated_vus,
+                },
+                applied,
+            ))
+        }
+        other => Err(format!(
+            "unsupported executor `{other}` (use constant-vus / ramping-vus / constant-arrival-rate)"
+        )),
+    }
+}
+
+/// Build a load-test plan YAML from a single HTTP request and an executor model (isomorphic to the frontend
+/// `buildLoadYaml`, which offers the same three executors).
 ///
 /// `thresholds` are engine expressions (already normalized by [`normalize_thresholds`]); they become the plan's top-level
 /// `thresholds` so the runner evaluates them at the end of the run.
 pub fn build_load_plan_yaml(
     request: &HttpRequest,
-    vus: u32,
-    duration_secs: u64,
-    ramp_up_secs: u64,
+    model: &LoadModel,
     thresholds: &[String],
 ) -> Result<String, String> {
-    let duration = format_duration_ms(duration_secs.saturating_mul(1000));
-    let ramp_up = format_duration_ms(ramp_up_secs.saturating_mul(1000));
+    let executor = match model {
+        LoadModel::ConstantVus {
+            vus,
+            duration_secs,
+            ramp_up_secs,
+        } => json!({
+            "type": "constant-vus",
+            "vus": vus,
+            "duration": format_duration_ms(duration_secs.saturating_mul(1000)),
+            "ramp_up": format_duration_ms(ramp_up_secs.saturating_mul(1000)),
+        }),
+        LoadModel::RampingVus {
+            start_vus,
+            max_vus,
+            stages,
+        } => {
+            let stages: Vec<Value> = stages
+                .iter()
+                .map(|s| {
+                    let mut node = json!({
+                        "target": s.target,
+                        "duration": format_duration_ms(s.duration_secs.saturating_mul(1000)),
+                        "ramp": s.ramp,
+                    });
+                    if let Some(up) = s.ramp_up_secs {
+                        node["ramp_up"] = json!(format_duration_ms(up.saturating_mul(1000)));
+                    }
+                    node
+                })
+                .collect();
+            let mut node = json!({
+                "type": "ramping-vus",
+                "start_vus": start_vus,
+                "stages": stages,
+            });
+            if *max_vus > 0 {
+                node["max_vus"] = json!(max_vus);
+            }
+            node
+        }
+        LoadModel::ConstantArrivalRate {
+            rate,
+            duration_secs,
+            ramp_up_secs,
+            pre_allocated_vus,
+        } => json!({
+            "type": "constant-arrival-rate",
+            "rate": rate,
+            "duration": format_duration_ms(duration_secs.saturating_mul(1000)),
+            "ramp_up": format_duration_ms(ramp_up_secs.saturating_mul(1000)),
+            "pre_allocated_vus": pre_allocated_vus,
+        }),
+    };
     let mut plan = json!({
         "name": "AI Load Test",
         "scenarios": [{
             "name": if request.name.is_empty() { "request" } else { &request.name },
-            "executor": {
-                "type": "constant-vus",
-                "vus": vus,
-                "duration": duration,
-                "ramp_up": ramp_up,
-            },
+            "executor": executor,
             "steps": [{ "type": "request", "request": request_node(request) }],
         }]
     });
@@ -762,7 +1194,12 @@ mod tests {
 
     #[test]
     fn load_yaml_parses_with_engine_and_keeps_placeholders() {
-        let yaml = build_load_plan_yaml(&http_req(), 20, 30, 5, &[]).unwrap();
+        let model = LoadModel::ConstantVus {
+            vus: 20,
+            duration_secs: 30,
+            ramp_up_secs: 5,
+        };
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
         assert!(
             yaml.contains("{{token}}"),
             "placeholder must be preserved verbatim: {yaml}"
@@ -811,7 +1248,12 @@ mod tests {
     #[test]
     fn load_yaml_carries_thresholds_into_the_plan() {
         let thresholds = vec!["http_req_duration: p(95) < 500".to_string()];
-        let yaml = build_load_plan_yaml(&http_req(), 10, 5, 1, &thresholds).unwrap();
+        let model = LoadModel::ConstantVus {
+            vus: 10,
+            duration_secs: 5,
+            ramp_up_secs: 1,
+        };
+        let yaml = build_load_plan_yaml(&http_req(), &model, &thresholds).unwrap();
         let plan = orbit_config::from_str(&yaml).expect("plan must parse");
         assert_eq!(plan.thresholds, thresholds);
     }
@@ -821,5 +1263,101 @@ mod tests {
         assert_eq!(format_duration_ms(500), "500ms");
         assert_eq!(format_duration_ms(1000), "1s");
         assert_eq!(format_duration_ms(1500), "1.5s");
+    }
+
+    #[test]
+    fn csv_parser_handles_quotes_crlf_and_bom() {
+        let csv =
+            "\u{feff}user,note\r\n\"alice\",\"hi, \"\"there\"\"\"\r\nbob,\"line1\nline2\"\r\n\r\n";
+        let (cols, rows) = parse_csv_rows(csv).unwrap();
+        assert_eq!(cols, vec!["user".to_string(), "note".to_string()]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            vec!["alice".to_string(), "hi, \"there\"".to_string()]
+        );
+        assert_eq!(rows[1][1], "line1\nline2");
+        let vars = csv_row_vars(&cols, &rows[0]);
+        assert_eq!(vars.get("user").map(String::as_str), Some("alice"));
+    }
+
+    #[test]
+    fn csv_parser_rejects_empty_and_header_only_and_pads_short_rows() {
+        assert!(parse_csv_rows("").is_err());
+        assert!(parse_csv_rows("a,b\n\n").is_err());
+        let (cols, rows) = parse_csv_rows("a,,c\n1\n").unwrap();
+        assert_eq!(
+            cols,
+            vec!["a".to_string(), "col2".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            rows[0],
+            vec!["1".to_string(), "".to_string(), "".to_string()]
+        );
+    }
+
+    #[test]
+    fn ramping_model_clamps_targets_and_builds_a_parseable_plan() {
+        let args = json!({
+            "executor": "ramping-vus",
+            "startVus": 2,
+            "maxVus": 500,
+            "stages": [
+                { "target": 500, "durationSec": 10, "ramp": "gradual" },
+                { "target": 20, "durationSec": 5, "ramp": "instant" },
+                { "target": 5, "durationSec": 5, "ramp": "jmeter", "rampUpSec": 3 }
+            ]
+        });
+        let (model, applied) = normalize_load_model(&args).unwrap();
+        assert_eq!(applied["clamped"], json!(true));
+        assert_eq!(applied["vus"], json!(100));
+        assert_eq!(applied["requestedVus"], json!(500));
+        assert_eq!(applied["durationSec"], json!(20));
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
+        let plan = orbit_config::from_str(&yaml).expect("ramping plan must parse");
+        assert_eq!(plan.scenarios.len(), 1);
+    }
+
+    #[test]
+    fn ramping_schedule_over_the_cap_is_rejected_instead_of_reshaped() {
+        let args = json!({
+            "executor": "ramping-vus",
+            "stages": [
+                { "target": 10, "durationSec": 80 },
+                { "target": 20, "durationSec": 80 }
+            ]
+        });
+        let err = normalize_load_model(&args).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn arrival_rate_model_clamps_rate_and_pool_and_reports_them() {
+        let args = json!({
+            "executor": "constant-arrival-rate",
+            "rate": 9999,
+            "durationSec": 5,
+            "vus": 500
+        });
+        let (model, applied) = normalize_load_model(&args).unwrap();
+        assert_eq!(
+            applied["rate"],
+            json!(crate::commands::ai_host::MAX_AI_RATE)
+        );
+        assert_eq!(applied["requestedRate"], json!(9999));
+        assert_eq!(applied["vus"], json!(crate::commands::ai_host::MAX_AI_VUS));
+        assert_eq!(applied["clamped"], json!(true));
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
+        let plan = orbit_config::from_str(&yaml).expect("arrival plan must parse");
+        assert_eq!(plan.scenarios.len(), 1);
+    }
+
+    #[test]
+    fn unknown_executor_and_missing_stages_are_reported() {
+        assert!(normalize_load_model(&json!({ "executor": "chaos" }))
+            .unwrap_err()
+            .contains("unsupported executor"));
+        let err = normalize_load_model(&json!({ "executor": "ramping-vus" })).unwrap_err();
+        assert!(err.contains("stages"), "{err}");
     }
 }

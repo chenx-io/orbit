@@ -794,43 +794,115 @@ function applyToolResult(
 }
 
 /** Assemble the context injected into the prompt (names only; secret values are never sent out). */
+/**
+ * The entity the user is currently looking at, derived from the active module so the assistant knows what "this"
+ * refers to outside the interface module as well (scenario / suite, load-test target, data model, …).
+ */
+function buildSelection(state: AppState): AiSelection | null {
+  switch (state.activeModule) {
+    case "api": {
+      // The data-model editor replaces the request pane while a model is open
+      const model = state.activeModelId
+        ? state.models.find((m) => m.id === state.activeModelId)
+        : null;
+      if (model) {
+        return {
+          kind: "model",
+          id: model.id,
+          name: model.name,
+          detail: tFormat("ai.context.model", model.fields?.length ?? 0),
+        } satisfies AiSelection;
+      }
+      const tab = state.tabs.find((t) => t.id === state.activeTabId);
+      if (!tab) return null;
+      // Prefer drafts (content the user is editing but has not saved yet)
+      const req = state.drafts[tab.requestId] ?? state.requests[tab.requestId];
+      if (!req) return null;
+      const url = "url" in req ? String(req.url) : "";
+      const method = "method" in req ? String(req.method) : "";
+      // Action list summary: lets the model immediately see "this request has pre-request DB actions / a few scripts"
+      // without probing first. Only counts and shapes are given, **never content** — content and indices always follow
+      // the latest get_request response (two copies would inevitably drift).
+      const pre = getPreActions(req).filter(
+        (a) => a.kind !== "interpolate",
+      ).length;
+      const post = getPostActions(req).length;
+      const actions = [
+        pre > 0 ? tFormat("ai.context.preActions", pre) : "",
+        post > 0 ? tFormat("ai.context.postActions", post) : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        kind: "request",
+        id: req.id,
+        name: req.name,
+        detail: [method ? `${method} ${url}` : url, actions]
+          .filter(Boolean)
+          .join(" · "),
+      } satisfies AiSelection;
+    }
+    case "automation": {
+      if (state.activeScenarioId) {
+        const scenario = state.scenarios.find(
+          (s) => s.id === state.activeScenarioId,
+        );
+        if (scenario) {
+          return {
+            kind: "scenario",
+            id: scenario.id,
+            name: scenario.name,
+            detail: tFormat("ai.context.scenario", scenario.steps.length),
+          } satisfies AiSelection;
+        }
+      }
+      if (state.activeSuiteId) {
+        const suite = state.scenarioSuites.find(
+          (s) => s.id === state.activeSuiteId,
+        );
+        if (suite) {
+          return {
+            kind: "suite",
+            id: suite.id,
+            name: suite.name,
+            detail: tFormat("ai.context.suite", suite.memberIds.length),
+          } satisfies AiSelection;
+        }
+      }
+      return null;
+    }
+    case "load": {
+      const cfg = state.loadTestConfig;
+      const req = cfg.requestId ? state.requests[cfg.requestId] : undefined;
+      if (!req) return null;
+      // Describe the configured model with the same vocabulary the module's own summary uses
+      const shape =
+        cfg.executor === "ramping-vus"
+          ? `${cfg.executor} · ${(cfg.stages ?? []).length} stages`
+          : cfg.executor === "constant-arrival-rate"
+            ? `${cfg.executor} · ${cfg.rate} rps · ${cfg.duration}`
+            : `${cfg.executor} · ${cfg.vus} VU · ${cfg.duration}`;
+      return {
+        kind: "loadTest",
+        id: req.id,
+        name: req.name,
+        detail: tFormat("ai.context.loadTest", shape),
+      } satisfies AiSelection;
+    }
+    default:
+      return null;
+  }
+}
+
 function buildContext(state: AppState): AiContextSummary {
   const env = state.environments.find((e) => e.id === state.activeEnvId);
   const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
-  const selection = (() => {
-    const tab = state.tabs.find((t) => t.id === state.activeTabId);
-    if (!tab) return null;
-    // Prefer drafts (content the user is editing but has not saved yet)
-    const req = state.drafts[tab.requestId] ?? state.requests[tab.requestId];
-    if (!req) return null;
-    const url = "url" in req ? String(req.url) : "";
-    const method = "method" in req ? String(req.method) : "";
-    // Action list summary: lets the model immediately see "this request has pre-request DB actions / a few scripts"
-    // without probing first. Only counts and shapes are given, **never content** — content and indices always follow
-    // the latest get_request response (two copies would inevitably drift).
-    const pre = getPreActions(req).filter(
-      (a) => a.kind !== "interpolate",
-    ).length;
-    const post = getPostActions(req).length;
-    const actions = [
-      pre > 0 ? tFormat("ai.context.preActions", pre) : "",
-      post > 0 ? tFormat("ai.context.postActions", post) : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    return {
-      kind: "request",
-      id: req.id,
-      name: req.name,
-      detail: [method ? `${method} ${url}` : url, actions]
-        .filter(Boolean)
-        .join(" · "),
-    } satisfies AiSelection;
-  })();
-  // If the currently selected request is already explicitly referenced, do not repeat it as a "selection"
+  const selection = buildSelection(state);
+  // If the current selection is already explicitly referenced, do not repeat it as a "selection"
   // (writing it twice would show the model the same constraint twice and waste tokens)
   const selectionDuplicated = state.aiReferences.some(
-    (r) => selection !== null && r.kind === "request" && r.id === selection.id,
+    (r) =>
+      selection !== null && r.kind === selection.kind && r.id === selection.id,
   );
   return {
     workspaceId: state.activeWorkspaceId,

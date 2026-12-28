@@ -31,6 +31,10 @@ use crate::commands::ai_plan;
 pub const MAX_AI_VUS: u32 = 100;
 /// Duration cap for a single load test (seconds).
 pub const MAX_AI_DURATION_SECS: u64 = 120;
+/// Arrival-rate cap for an AI-run open-model load test (requests per second).
+pub const MAX_AI_RATE: u32 = 500;
+/// Cap on the number of plan executions one data-driven scenario run may issue (rows × iterations).
+const MAX_AI_DATA_RUNS: usize = 50;
 /// Character cap for the response body fed back to the model.
 const BODY_EXCERPT_CHARS: usize = 4_000;
 
@@ -59,6 +63,14 @@ enum WriteOp {
     UpdateDataSet(ScenarioDataSet),
     CreateEnvironment(Environment),
     UpdateEnvironment(Environment),
+    DeleteRequest {
+        id: String,
+        collection_id: Option<String>,
+        parent_id: Option<String>,
+    },
+    DeleteScenario(String),
+    DeleteSuite(String),
+    DeleteDataSet(String),
 }
 
 struct Prepared {
@@ -133,6 +145,12 @@ pub enum UndoOp {
         id: String,
     },
     RestoreEnvironment(Box<Environment>),
+    /// Undo of a deletion: re-insert the request entity and (when it lived in a collection tree) its node.
+    RestoreDeletedRequest {
+        request: Box<ApiRequest>,
+        collection_id: Option<String>,
+        parent_id: Option<String>,
+    },
 }
 
 /// Tauri host.
@@ -1103,6 +1121,182 @@ impl TauriToolHost {
                     op: WriteOp::UpdateEnvironment(entity),
                 }
             }
+            "delete_request" => {
+                let request_id = vd::require_str(args, "requestId")?;
+                let existing = self.data.request(&request_id).ok_or_else(|| {
+                    Self::tool_err(
+                        name,
+                        format!("request {request_id} does not exist; call list_requests first"),
+                    )
+                })?;
+                if !matches!(existing, ApiRequest::Http(_)) {
+                    return Err(Self::tool_err(
+                        name,
+                        format!(
+                            "request {request_id} uses protocol `{}`: non-HTTP requests are read-only for the assistant and cannot be deleted here - ask the user to remove it in the interface module",
+                            existing.protocol()
+                        ),
+                    ));
+                }
+                // Deleting a request that scenario steps still point at would leave them dangling (the scenario would fail
+                // at run time with "endpoint does not exist"); refuse and name the scenarios so the model can update them first.
+                let users: Vec<String> = self
+                    .data
+                    .scenarios_in(&ws)
+                    .into_iter()
+                    .filter(|sc| steps_reference_request(&sc.steps, &request_id))
+                    .map(|sc| format!("{} ({})", sc.name, sc.id))
+                    .collect();
+                if !users.is_empty() {
+                    return Err(Self::tool_err(
+                        name,
+                        format!(
+                            "request {request_id} is still referenced by scenario steps: {}; update those scenarios first",
+                            users.join(", ")
+                        ),
+                    ));
+                }
+                // Remember where the tree node lives so a revert can put the request back in the same place
+                let placement = self.data.collections_in(&ws).into_iter().find_map(|c| {
+                    locate_request_node(&c.items, &request_id).map(|parent| (c.id, parent))
+                });
+                let (collection_id, parent_id) = match placement {
+                    Some((cid, parent)) => (Some(cid), parent),
+                    None => (None, None),
+                };
+                Prepared {
+                    scope: "request",
+                    title: format!("Delete request: {}", existing.name()),
+                    target: format!("Request {}", existing.name()),
+                    action: ProposalAction::DeleteRequest {
+                        request_id: request_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: Value::Null,
+                    op: WriteOp::DeleteRequest {
+                        id: request_id,
+                        collection_id,
+                        parent_id,
+                    },
+                }
+            }
+            "delete_scenario" => {
+                let scenario_id = vd::require_str(args, "scenarioId")?;
+                let existing = self
+                    .data
+                    .scenarios_in(&ws)
+                    .into_iter()
+                    .find(|sc| sc.id == scenario_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "scenario {scenario_id} does not exist; call list_scenarios first"
+                            ),
+                        )
+                    })?;
+                let suites: Vec<String> = self
+                    .data
+                    .scenario_suites_in(&ws)
+                    .into_iter()
+                    .filter(|s| s.member_ids.iter().any(|m| m == &scenario_id))
+                    .map(|s| format!("{} ({})", s.name, s.id))
+                    .collect();
+                if !suites.is_empty() {
+                    return Err(Self::tool_err(
+                        name,
+                        format!(
+                            "scenario {scenario_id} is still a member of suite(s): {}; update those suites first",
+                            suites.join(", ")
+                        ),
+                    ));
+                }
+                Prepared {
+                    scope: "scenario",
+                    title: format!("Delete scenario: {}", existing.name),
+                    target: format!("Scenario {}", existing.name),
+                    action: ProposalAction::DeleteScenario {
+                        scenario_id: scenario_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: Value::Null,
+                    op: WriteOp::DeleteScenario(scenario_id),
+                }
+            }
+            "delete_suite" => {
+                let suite_id = vd::require_str(args, "suiteId")?;
+                let existing = self
+                    .data
+                    .scenario_suites_in(&ws)
+                    .into_iter()
+                    .find(|s| s.id == suite_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!("suite {suite_id} does not exist; call list_scenarios first"),
+                        )
+                    })?;
+                Prepared {
+                    scope: "scenario",
+                    title: format!(
+                        "Delete suite: {} ({} members)",
+                        existing.name,
+                        existing.member_ids.len()
+                    ),
+                    target: format!("Suite {}", existing.name),
+                    action: ProposalAction::DeleteSuite {
+                        suite_id: suite_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: Value::Null,
+                    op: WriteOp::DeleteSuite(suite_id),
+                }
+            }
+            "delete_data_set" => {
+                let data_set_id = vd::require_str(args, "dataSetId")?;
+                let existing = self
+                    .data
+                    .scenario_data_sets_in(&ws)
+                    .into_iter()
+                    .find(|d| d.id == data_set_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "data set {data_set_id} does not exist; call list_scenarios first"
+                            ),
+                        )
+                    })?;
+                // Deleting a bound data set unbinds its scenarios; refuse so the binding is not silently lost
+                // (and so a revert restores the exact previous state).
+                let users: Vec<String> = self
+                    .data
+                    .scenarios_in(&ws)
+                    .into_iter()
+                    .filter(|sc| sc.data_set_id.as_deref() == Some(data_set_id.as_str()))
+                    .map(|sc| format!("{} ({})", sc.name, sc.id))
+                    .collect();
+                if !users.is_empty() {
+                    return Err(Self::tool_err(
+                        name,
+                        format!(
+                            "data set {data_set_id} is still bound to scenario(s): {}; unbind or update those scenarios first",
+                            users.join(", ")
+                        ),
+                    ));
+                }
+                Prepared {
+                    scope: "scenario",
+                    title: format!("Delete data set: {}", existing.name),
+                    target: format!("Data set {}", existing.name),
+                    action: ProposalAction::DeleteDataSet {
+                        data_set_id: data_set_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: Value::Null,
+                    op: WriteOp::DeleteDataSet(data_set_id),
+                }
+            }
             _ => return Ok(None),
         };
         Ok(Some(prepared))
@@ -1179,6 +1373,22 @@ impl TauriToolHost {
                     AiError::Invalid(format!("environment {} no longer exists", e.id))
                 })?))
             }
+            WriteOp::DeleteRequest {
+                collection_id,
+                parent_id,
+                ..
+            } => UndoOp::RestoreDeletedRequest {
+                request: Box::new(restore(prepared, "request")?),
+                collection_id: collection_id.clone(),
+                parent_id: parent_id.clone(),
+            },
+            WriteOp::DeleteScenario(_) => {
+                UndoOp::RestoreScenario(Box::new(restore(prepared, "scenario")?))
+            }
+            WriteOp::DeleteSuite(_) => UndoOp::RestoreSuite(Box::new(restore(prepared, "suite")?)),
+            WriteOp::DeleteDataSet(_) => {
+                UndoOp::RestoreDataSet(Box::new(restore(prepared, "data set")?))
+            }
         };
         Ok(undo)
     }
@@ -1252,6 +1462,36 @@ impl TauriToolHost {
             WriteOp::CreateEnvironment(e) | WriteOp::UpdateEnvironment(e) => self
                 .data
                 .upsert_environment(e.clone())
+                .await
+                .map_err(db_err)?,
+            WriteOp::DeleteRequest {
+                id, collection_id, ..
+            } => {
+                if let Some(cid) = collection_id {
+                    let ws = self.ws();
+                    if let Some(mut collection) = self
+                        .data
+                        .collections_in(&ws)
+                        .into_iter()
+                        .find(|c| &c.id == cid)
+                    {
+                        if remove_request_node(&mut collection.items, id) {
+                            self.data
+                                .upsert_collection(collection)
+                                .await
+                                .map_err(db_err)?;
+                        }
+                    }
+                }
+                self.data.remove_request(id).await.map_err(db_err)?;
+            }
+            WriteOp::DeleteScenario(id) => self.data.remove_scenario(id).await.map_err(db_err)?,
+            WriteOp::DeleteSuite(id) => {
+                self.data.remove_scenario_suite(id).await.map_err(db_err)?
+            }
+            WriteOp::DeleteDataSet(id) => self
+                .data
+                .remove_scenario_data_set(id)
                 .await
                 .map_err(db_err)?,
         }
@@ -1408,11 +1648,58 @@ impl TauriToolHost {
         }
     }
 
+    /// Execute one scenario plan (one row / one undifferentiated run) and return the raw runner result.
+    async fn run_scenario_plan(
+        &self,
+        scenario: &Scenario,
+        requests: &HashMap<String, ApiRequest>,
+        extra_vars: &HashMap<String, String>,
+        iterations: u32,
+        row_label: Option<usize>,
+    ) -> AiResult<Value> {
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        let yaml = ai_plan::build_scenario_plan_yaml_with_iterations(
+            scenario, requests, extra_vars, iterations,
+        )
+        .map_err(|m| Self::tool_err("run_scenario", m))?;
+        let plan = orbit_config::from_str(&yaml)
+            .map_err(|e| Self::tool_err("run_scenario", format!("plan parse failed: {e}")))?;
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(64);
+        // Step progress goes into the AI event buffer, so the frontend drawer shows which step the scenario is on
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            while let Ok(msg) = rx.recv().await {
+                let message = match row_label {
+                    Some(row) => format!("[row {row}] {msg}"),
+                    None => msg,
+                };
+                bus.push(orbit_ai::AiEvent::Progress { message });
+            }
+        });
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = watch_cancel(&self.cancel, &abort);
+        let runner = orbit_server::load::LoadRunner::new();
+        let result = runner
+            .run_plan_with_events_opts(plan, 1, "10s", Some(abort), tx, false)
+            .await;
+        watcher.abort();
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        result.map_err(|e| Self::tool_err("run_scenario", e))
+    }
+
     /// Run an automation scenario (via LoadRunner, the same executor as the automation module).
     ///
     /// `env_override` replaces the scenario's own environment for this run (`run_scenario.environmentId`, and suite runs
     /// where the suite environment wins). Cancellation (the user pressed "stop") flips the runner's abort flag so the real
     /// execution stops instead of continuing in the background.
+    ///
+    /// Data-driven scenarios (`useDataSet` + `dataSetId`) are expanded row by row exactly like the Automation module:
+    /// every CSV row becomes its own plan with the row's variables merged over the environment (row wins), respecting
+    /// `iterations`, `onError` (stop / continue / next-loop) and reporting which rows failed.
     async fn run_scenario_with_env(
         &self,
         scenario_id: &str,
@@ -1433,44 +1720,137 @@ impl TauriToolHost {
                     format!("scenario {scenario_id} does not exist; call list_scenarios first"),
                 )
             })?;
-        // Data-driven scenarios (useDataSet) are expanded row-by-row on the frontend; this direct path runs the steps once
-        // with the environment variables. Surface that as a warning instead of silently pretending the rows ran.
-        let data_driven = scenario.use_data_set.unwrap_or(false) && scenario.data_set_id.is_some();
         let requests: HashMap<String, ApiRequest> = self.data.requests().into_iter().collect();
         let env_id = env_override
             .map(str::to_string)
             .or_else(|| scenario.env_id.clone());
-        let vars = self.env_vars(env_id.as_deref());
-        let yaml = ai_plan::build_scenario_plan_yaml(&scenario, &requests, &vars)
-            .map_err(|m| Self::tool_err("run_scenario", m))?;
-        let plan = orbit_config::from_str(&yaml)
-            .map_err(|e| Self::tool_err("run_scenario", format!("plan parse failed: {e}")))?;
-        let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(64);
-        // Step progress goes into the AI event buffer, so the frontend drawer shows which step the scenario is on
-        let bus = self.bus.clone();
-        tokio::spawn(async move {
-            while let Ok(msg) = rx.recv().await {
-                bus.push(orbit_ai::AiEvent::Progress { message: msg });
-            }
-        });
-        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watcher = watch_cancel(&self.cancel, &abort);
-        let runner = orbit_server::load::LoadRunner::new();
-        let result = runner
-            .run_plan_with_events_opts(plan, 1, "10s", Some(abort), tx, false)
-            .await;
-        watcher.abort();
-        if self.cancel.is_cancelled() {
-            return Err(AiError::Cancelled);
+        let base_vars = self.env_vars(env_id.as_deref());
+        let iterations = scenario.iterations.unwrap_or(1).max(1);
+        let data_driven = scenario.use_data_set.unwrap_or(false) && scenario.data_set_id.is_some();
+        if !data_driven {
+            return self
+                .run_scenario_plan(&scenario, &requests, &base_vars, iterations, None)
+                .await;
         }
-        let mut value = result.map_err(|e| Self::tool_err("run_scenario", e))?;
-        if data_driven {
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert(
-                    "warnings".into(),
-                    json!(["this scenario is data-driven (useDataSet); AI runs execute the steps once and do not expand the CSV rows - run it in the Automation module to cover every row"]),
+
+        // Data-driven: resolve the bound data set; a missing / unparsable one falls back to a single pass with a warning
+        // (same "record the warning, do not block the run" rule the Automation module applies).
+        let data_set = scenario.data_set_id.as_deref().and_then(|id| {
+            self.data
+                .scenario_data_sets_in(&ws)
+                .into_iter()
+                .find(|d| d.id == id)
+        });
+        let Some(data_set) = data_set else {
+            let mut value = self
+                .run_scenario_plan(&scenario, &requests, &base_vars, iterations, None)
+                .await?;
+            insert_warning(
+                &mut value,
+                "this scenario is marked data-driven but its data set no longer exists; the steps ran once without row variables",
+            );
+            return Ok(value);
+        };
+        let (columns, rows) = match ai_plan::parse_csv_rows(&data_set.csv) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let mut value = self
+                    .run_scenario_plan(&scenario, &requests, &base_vars, iterations, None)
+                    .await?;
+                insert_warning(
+                    &mut value,
+                    &format!(
+                        "data set `{}` could not be parsed ({err}); the steps ran once without row variables",
+                        data_set.name
+                    ),
                 );
+                return Ok(value);
             }
+        };
+        let total_runs = rows.len().saturating_mul(iterations as usize);
+        if total_runs > MAX_AI_DATA_RUNS {
+            return Err(Self::tool_err(
+                "run_scenario",
+                format!(
+                    "this data-driven scenario would run {} rows x {} iterations = {total_runs} runs, above the {MAX_AI_DATA_RUNS}-run cap for one AI run; \
+                     lower the scenario's iterations or run it in the Automation module",
+                    rows.len(),
+                    iterations
+                ),
+            ));
+        }
+        let on_error = scenario.on_error.as_deref().unwrap_or("stop");
+        let mut cases: Vec<Value> = Vec::new();
+        let mut failed_rows: Vec<usize> = Vec::new();
+        let mut passed_rows = 0usize;
+        let mut attempted_rows = 0usize;
+        let mut halted = false;
+        for (idx, row) in rows.iter().enumerate() {
+            let row_no = idx + 1;
+            attempted_rows += 1;
+            // Row variables override the environment, mirroring `{ ...envVars, ...rowVars }` in the frontend runner
+            let mut run_vars = base_vars.clone();
+            run_vars.extend(ai_plan::csv_row_vars(&columns, row));
+            let mut row_failed = false;
+            let mut row_error: Option<String> = None;
+            let mut row_duration = 0u64;
+            for _ in 0..iterations {
+                if self.cancel.is_cancelled() {
+                    return Err(AiError::Cancelled);
+                }
+                let started = std::time::Instant::now();
+                let value = self
+                    .run_scenario_plan(&scenario, &requests, &run_vars, 1, Some(row_no))
+                    .await?;
+                row_duration += started.elapsed().as_millis() as u64;
+                if let Some(err) = scenario_run_failure(&value) {
+                    row_failed = true;
+                    if row_error.is_none() {
+                        row_error = Some(err);
+                    }
+                    if on_error == "stop" {
+                        halted = true;
+                        break;
+                    }
+                    if on_error == "next-loop" {
+                        break;
+                    }
+                }
+            }
+            if row_failed {
+                failed_rows.push(row_no);
+            } else {
+                passed_rows += 1;
+            }
+            cases.push(json!({
+                "name": format!("row {row_no}"),
+                "status": if row_failed { "failed" } else { "passed" },
+                "row": row_no,
+                "runs": iterations,
+                "durationMs": row_duration,
+                "error": row_error,
+            }));
+            if halted {
+                break;
+            }
+        }
+        let mut value = json!({
+            "status": "completed",
+            "dataDriven": true,
+            "dataSet": { "id": data_set.id, "name": data_set.name },
+            "rows": rows.len(),
+            "iterations": iterations,
+            "passed": passed_rows,
+            "failed": attempted_rows - passed_rows,
+            "total": attempted_rows,
+            "failedRows": failed_rows,
+            "cases": cases,
+        });
+        if halted {
+            value["warnings"] = json!([format!(
+                "stopped at failed row {} because onError=stop; later rows did not run",
+                failed_rows.last().copied().unwrap_or(0)
+            )]);
         }
         Ok(value)
     }
@@ -1554,9 +1934,8 @@ impl TauriToolHost {
     async fn run_load_test(
         &self,
         request_id: &str,
-        vus: u32,
-        duration_secs: u64,
-        ramp_up_secs: u64,
+        model: &ai_plan::LoadModel,
+        applied: &Value,
         thresholds: &[String],
     ) -> AiResult<Value> {
         if self.cancel.is_cancelled() {
@@ -1574,24 +1953,31 @@ impl TauriToolHost {
                 "load tests currently support HTTP requests only",
             ));
         };
-        let applied_vus = vus.clamp(1, MAX_AI_VUS);
-        let applied_duration = duration_secs.clamp(1, MAX_AI_DURATION_SECS);
-        let ramp = ramp_up_secs.min(applied_duration);
-        let clamped =
-            applied_vus != vus || applied_duration != duration_secs || ramp != ramp_up_secs;
-        let yaml =
-            ai_plan::build_load_plan_yaml(&http, applied_vus, applied_duration, ramp, thresholds)
-                .map_err(|m| Self::tool_err("run_load_test", m))?;
+        let yaml = ai_plan::build_load_plan_yaml(&http, model, thresholds)
+            .map_err(|m| Self::tool_err("run_load_test", m))?;
         let plan = orbit_config::from_str(&yaml)
             .map_err(|e| Self::tool_err("run_load_test", format!("plan parse failed: {e}")))?;
+        // The runner applies its `vus` / `duration` arguments to constant-vus and arrival-rate plans, so pass the
+        // clamped model values (ramping schedules are fully described by their stages and ignore these).
+        let (runner_vus, runner_duration_secs) = match model {
+            ai_plan::LoadModel::ConstantVus {
+                vus, duration_secs, ..
+            } => (*vus, *duration_secs),
+            ai_plan::LoadModel::RampingVus { .. } => (1, 1),
+            ai_plan::LoadModel::ConstantArrivalRate {
+                pre_allocated_vus,
+                duration_secs,
+                ..
+            } => (*pre_allocated_vus, *duration_secs),
+        };
         let runner = orbit_server::load::LoadRunner::new();
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watcher = watch_cancel(&self.cancel, &abort);
         let result = runner
             .run_plan(
                 plan,
-                applied_vus,
-                &ai_plan::format_duration_ms(applied_duration * 1000),
+                runner_vus,
+                &ai_plan::format_duration_ms(runner_duration_secs * 1000),
                 Some(abort),
             )
             .await;
@@ -1601,18 +1987,7 @@ impl TauriToolHost {
         }
         let mut value = result.map_err(|e| Self::tool_err("run_load_test", e))?;
         if let Some(obj) = value.as_object_mut() {
-            obj.insert(
-                "applied".into(),
-                json!({
-                    "vus": applied_vus,
-                    "durationSec": applied_duration,
-                    "rampUpSec": ramp,
-                    "requestedVus": vus,
-                    "requestedDurationSec": duration_secs,
-                    "requestedRampUpSec": ramp_up_secs,
-                    "clamped": clamped,
-                }),
-            );
+            obj.insert("applied".into(), applied.clone());
         }
         Ok(value)
     }
@@ -1629,6 +2004,51 @@ fn watch_cancel(
         cancel.cancelled().await;
         abort.store(true, std::sync::atomic::Ordering::SeqCst);
     })
+}
+
+/// Append a warning to a runner result payload (the summarizers surface it to both the model and the UI).
+fn insert_warning(value: &mut Value, message: &str) {
+    if let Some(obj) = value.as_object_mut() {
+        let mut list = obj
+            .get("warnings")
+            .and_then(|w| w.as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.push(json!(message));
+        obj.insert("warnings".into(), json!(list));
+    }
+}
+
+/// Why one scenario plan execution failed (`None` = every step passed).
+///
+/// Reads the raw runner result: `status: "error"` wins, otherwise the aggregate `summary` counts decide
+/// (`total_failures > 0`) — the same criterion the run report uses.
+pub fn scenario_run_failure(value: &Value) -> Option<String> {
+    if value.get("status").and_then(|s| s.as_str()) == Some("error") {
+        return Some(
+            value
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("run failed")
+                .to_string(),
+        );
+    }
+    let summary = value.get("summary");
+    let total = summary
+        .and_then(|s| s.get("total_requests"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let failures = summary
+        .and_then(|s| s.get("total_failures"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if failures > 0 {
+        return Some(format!("{failures} of {total} steps failed"));
+    }
+    if value.get("all_thresholds_passed").and_then(|v| v.as_bool()) == Some(false) {
+        return Some("threshold checks failed".into());
+    }
+    None
 }
 
 /// Build the model-facing summary + structured payload of one run report, including a comparison with the previous
@@ -1986,6 +2406,43 @@ pub async fn revert_applied(
                 .await
                 .map_err(err)?;
         }
+        UndoOp::RestoreDeletedRequest {
+            request,
+            collection_id,
+            parent_id,
+        } => {
+            data.upsert_request((**request).clone())
+                .await
+                .map_err(err)?;
+            if let Some(cid) = collection_id {
+                let Some(mut collection) = data
+                    .collections_in(workspace_id)
+                    .into_iter()
+                    .find(|c| c.id == *cid)
+                else {
+                    return Err(format!(
+                        "collection {cid} no longer exists; the request entity was restored but its tree node could not be re-attached"
+                    ));
+                };
+                // Prefer the original parent folder; fall back to the collection root if that folder is gone
+                let placed = match parent_id {
+                    Some(pid) => {
+                        insert_request_node(&mut collection.items, request.id(), Some(pid))
+                            || insert_request_node(&mut collection.items, request.id(), None)
+                    }
+                    None => insert_request_node(&mut collection.items, request.id(), None),
+                };
+                if !placed {
+                    tracing::warn!(
+                        target: "orbit_ai",
+                        "reverted request {} but could not re-attach its tree node in collection {}",
+                        request.id(),
+                        collection.id
+                    );
+                }
+                data.upsert_collection(collection).await.map_err(err)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2008,6 +2465,39 @@ fn redact_environment(env: &Environment, previous: Option<&Environment>) -> Valu
         }
     }
     value
+}
+
+/// Locate a request node in a collection tree: `Some(None)` = at the collection root, `Some(Some(folder_id))` = inside
+/// that folder, `None` = not in this tree.
+fn locate_request_node(items: &[CollectionItem], request_id: &str) -> Option<Option<String>> {
+    for item in items {
+        match item {
+            CollectionItem::Request {
+                request_id: rid, ..
+            } if rid == request_id => return Some(None),
+            CollectionItem::Folder { id, items, .. } => {
+                if let Some(found) = locate_request_node(items, request_id) {
+                    return Some(Some(found.unwrap_or_else(|| id.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether any step (including nested loop / condition / group children) references the request.
+fn steps_reference_request(steps: &[ScenarioStep], request_id: &str) -> bool {
+    steps.iter().any(|step| match step {
+        ScenarioStep::Request(r) => r.request_id.as_deref() == Some(request_id),
+        ScenarioStep::Loop(s) => steps_reference_request(&s.children, request_id),
+        ScenarioStep::Condition(s) => {
+            steps_reference_request(&s.children, request_id)
+                || steps_reference_request(&s.else_children, request_id)
+        }
+        ScenarioStep::Group(s) => steps_reference_request(&s.children, request_id),
+        ScenarioStep::Wait(_) | ScenarioStep::Setvar(_) => false,
+    })
 }
 
 /// Remove a request node (recursively) from a collection tree; returns true when it was found.
@@ -2147,14 +2637,31 @@ pub fn summarize_load_result(value: &Value) -> (String, Value) {
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "?".into())
             };
+            let mut parts = vec![
+                format!("vus {}->{}", num("requestedVus"), num("vus")),
+                format!(
+                    "durationSec {}->{}",
+                    num("requestedDurationSec"),
+                    num("durationSec")
+                ),
+                format!(
+                    "rampUpSec {}->{}",
+                    num("requestedRampUpSec"),
+                    num("rampUpSec")
+                ),
+            ];
+            // Open-model plans also clamp the arrival rate; only mention it when it actually moved
+            if let (Some(req_rate), Some(rate)) = (
+                applied.get("requestedRate").and_then(|v| v.as_u64()),
+                applied.get("rate").and_then(|v| v.as_u64()),
+            ) {
+                if req_rate != rate {
+                    parts.push(format!("rate {req_rate}->{rate} req/s"));
+                }
+            }
             text.push_str(&format!(
-                " (requested values were clamped to the product caps: vus {}->{}, durationSec {}->{}, rampUpSec {}->{})",
-                num("requestedVus"),
-                num("vus"),
-                num("requestedDurationSec"),
-                num("durationSec"),
-                num("requestedRampUpSec"),
-                num("rampUpSec"),
+                " (requested values were clamped to the product caps: {})",
+                parts.join(", ")
             ));
         }
     }
@@ -2162,6 +2669,10 @@ pub fn summarize_load_result(value: &Value) -> (String, Value) {
 }
 
 /// Summarize a scenario run result into a model-readable sentence + structured payload.
+///
+/// Two shapes exist: a plain/first-pass execution (aggregate counts or per-step cases) and a **data-driven** run
+/// (`dataDriven: true`) whose rows were executed one by one — the latter reports passed/failed rows and which row
+/// numbers failed, and keeps `passed`/`total` so callers (e.g. `run_suite`) can decide pass/fail uniformly.
 pub fn summarize_scenario_result(value: &Value) -> (String, Value) {
     if value.get("status").and_then(|s| s.as_str()) == Some("error") {
         let msg = value
@@ -2175,6 +2686,90 @@ pub fn summarize_scenario_result(value: &Value) -> (String, Value) {
         .and_then(|c| c.as_array())
         .cloned()
         .unwrap_or_default();
+    let (text, payload) = if value.get("dataDriven").and_then(|v| v.as_bool()) == Some(true) {
+        let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+        let passed_rows = value.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let failed_rows: Vec<String> = value
+            .get("failedRows")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| r.as_u64().map(|n| n.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let data_set_name = value
+            .get("dataSet")
+            .and_then(|d| d.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("data set");
+        let text = if failed_rows.is_empty() {
+            format!("Scenario run complete: all {total} data rows from `{data_set_name}` passed")
+        } else {
+            let shown: Vec<String> = failed_rows.iter().take(10).cloned().collect();
+            let more = if failed_rows.len() > shown.len() {
+                format!(", +{} more", failed_rows.len() - shown.len())
+            } else {
+                String::new()
+            };
+            format!(
+                "Scenario run complete: {} of {total} data rows failed (rows {}{more}, data set `{data_set_name}`)",
+                failed_rows.len(),
+                shown.join(", ")
+            )
+        };
+        let row_detail: Vec<Value> = cases
+            .iter()
+            .take(50)
+            .map(|c| {
+                json!({
+                    "row": c.get("row"),
+                    "status": c.get("status"),
+                    "runs": c.get("runs"),
+                    "durationMs": c.get("durationMs"),
+                    "error": c.get("error"),
+                })
+            })
+            .collect();
+        (
+            text,
+            json!({
+                "passed": passed_rows,
+                "failed": failed_rows.len(),
+                "total": total,
+                "rows": total,
+                "iterations": value.get("iterations"),
+                "dataSet": value.get("dataSet"),
+                "failedRows": value.get("failedRows"),
+                "cases": row_detail,
+            }),
+        )
+    } else {
+        summarize_scenario_plan_result(value, &cases)
+    };
+    // Warnings produced by the host (e.g. a data set that could not be parsed) travel to both the model and the UI
+    // payload, so the model can relay them instead of claiming every row ran.
+    let warnings: Vec<String> = value
+        .get("warnings")
+        .and_then(|w| w.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if warnings.is_empty() {
+        return (text, payload);
+    }
+    let mut payload = payload;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("warnings".into(), json!(warnings));
+    }
+    (format!("{text} · note: {}", warnings.join("; ")), payload)
+}
+
+/// Summarize one non-data-driven scenario execution (aggregate `summary` counts, or per-step `cases`).
+fn summarize_scenario_plan_result(value: &Value, cases: &[Value]) -> (String, Value) {
     let passed = cases
         .iter()
         .filter(|c| c.get("status").and_then(|s| s.as_str()) == Some("passed"))
@@ -2191,7 +2786,7 @@ pub fn summarize_scenario_result(value: &Value) -> (String, Value) {
             })
         })
         .collect();
-    let (text, payload) = if cases.is_empty() {
+    if cases.is_empty() {
         // The engine returns aggregate counts (total_requests / total_failures), with no per-step detail
         let summary = value.get("summary").cloned().unwrap_or(Value::Null);
         let total = summary
@@ -2231,26 +2826,7 @@ pub fn summarize_scenario_result(value: &Value) -> (String, Value) {
             ),
             json!({ "passed": passed, "total": cases.len(), "cases": detail }),
         )
-    };
-    // Warnings produced by the host (e.g. a data-driven scenario whose CSV rows were not expanded) travel to both the model
-    // and the UI payload, so the model can relay them instead of claiming every row ran.
-    let warnings: Vec<String> = value
-        .get("warnings")
-        .and_then(|w| w.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if warnings.is_empty() {
-        return (text, payload);
     }
-    let mut payload = payload;
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("warnings".into(), json!(warnings));
-    }
-    (format!("{text} · note: {}", warnings.join("; ")), payload)
 }
 
 /// Summarize a suite run into a model-readable sentence + structured payload.
@@ -2538,13 +3114,12 @@ impl ToolHost for TauriToolHost {
             }
             "run_load_test" => {
                 let id = vd::require_str(args, "requestId")?;
-                let vus = vd::opt_u64(args, "vus").unwrap_or(1) as u32;
-                let duration = vd::opt_u64(args, "durationSec").unwrap_or(10);
-                let ramp = vd::opt_u64(args, "rampUpSec").unwrap_or(0);
+                let (model, applied) =
+                    ai_plan::normalize_load_model(args).map_err(|m| Self::tool_err(name, m))?;
                 let thresholds = ai_plan::normalize_thresholds(args.get("thresholds"))
                     .map_err(|m| Self::tool_err(name, m))?;
                 let raw = self
-                    .run_load_test(&id, vus, duration, ramp, &thresholds)
+                    .run_load_test(&id, &model, &applied, &thresholds)
                     .await?;
                 let (summary, payload) = summarize_load_result(&raw);
                 Ok(ToolOutcome {
@@ -2870,5 +3445,198 @@ mod tests {
         assert!(compile_report_detail(&[], None, None)
             .unwrap_err()
             .contains("no run reports"));
+    }
+
+    #[test]
+    fn data_driven_summary_counts_failed_rows_and_names_them() {
+        let value = json!({
+            "status": "completed",
+            "dataDriven": true,
+            "dataSet": { "id": "ds1", "name": "login.csv" },
+            "rows": 3,
+            "iterations": 1,
+            "passed": 2,
+            "failed": 1,
+            "total": 3,
+            "failedRows": [2],
+            "cases": [
+                { "name": "row 1", "status": "passed", "row": 1, "runs": 1, "durationMs": 12, "error": null },
+                { "name": "row 2", "status": "failed", "row": 2, "runs": 1, "durationMs": 30, "error": "1 of 2 steps failed" }
+            ]
+        });
+        let (text, payload) = summarize_scenario_result(&value);
+        assert!(
+            text.contains("1 of 3 data rows failed (rows 2, data set `login.csv`)"),
+            "{text}"
+        );
+        assert!(text.contains("login.csv"), "{text}");
+        assert_eq!(payload["passed"], 2);
+        assert_eq!(payload["total"], 3);
+        assert_eq!(payload["failed"], 1);
+        assert_eq!(payload["failedRows"][0], 2);
+        assert_eq!(payload["cases"][1]["row"], 2);
+
+        let ok = json!({
+            "status": "completed", "dataDriven": true,
+            "dataSet": { "id": "ds1", "name": "login.csv" },
+            "rows": 2, "iterations": 1, "passed": 2, "failed": 0, "total": 2,
+            "failedRows": [], "cases": []
+        });
+        let (text, payload) = summarize_scenario_result(&ok);
+        assert!(
+            text.contains("all 2 data rows from `login.csv` passed"),
+            "{text}"
+        );
+        assert_eq!(payload["passed"], payload["total"]);
+    }
+
+    #[test]
+    fn scenario_failure_detection_reads_the_runner_shapes() {
+        let failed = json!({
+            "status": "completed",
+            "summary": { "total_requests": 3, "total_failures": 1 }
+        });
+        assert_eq!(
+            scenario_run_failure(&failed).as_deref(),
+            Some("1 of 3 steps failed")
+        );
+        let ok = json!({
+            "status": "completed",
+            "summary": { "total_requests": 3, "total_failures": 0 },
+            "all_thresholds_passed": true
+        });
+        assert!(scenario_run_failure(&ok).is_none());
+        let error = json!({ "status": "error", "error": "connect refused" });
+        assert_eq!(
+            scenario_run_failure(&error).as_deref(),
+            Some("connect refused")
+        );
+        let gate = json!({
+            "status": "completed",
+            "summary": { "total_requests": 1, "total_failures": 0 },
+            "all_thresholds_passed": false
+        });
+        assert!(scenario_run_failure(&gate).is_some());
+    }
+
+    #[test]
+    fn request_nodes_can_be_located_in_nested_tree() {
+        let items = vec![
+            CollectionItem::Request {
+                id: "n1".into(),
+                request_id: "r-root".into(),
+            },
+            CollectionItem::Folder {
+                id: "f1".into(),
+                name: "Auth".into(),
+                items: vec![CollectionItem::Folder {
+                    id: "f2".into(),
+                    name: "Login".into(),
+                    items: vec![CollectionItem::Request {
+                        id: "n2".into(),
+                        request_id: "r-deep".into(),
+                    }],
+                }],
+            },
+        ];
+        assert_eq!(locate_request_node(&items, "r-root"), Some(None));
+        assert_eq!(
+            locate_request_node(&items, "r-deep"),
+            Some(Some("f2".to_string()))
+        );
+        assert_eq!(locate_request_node(&items, "missing"), None);
+    }
+
+    #[test]
+    fn nested_steps_are_scanned_for_request_references() {
+        let step = |id: &str| {
+            ScenarioStep::Request(orbit_data::model::StepRequest {
+                base: orbit_data::model::StepBase {
+                    id: id.into(),
+                    name: id.into(),
+                    disabled: None,
+                },
+                request_id: Some(id.into()),
+                extract_path: None,
+                extract_var: None,
+                extract_type: None,
+            })
+        };
+        let steps = vec![ScenarioStep::Loop(orbit_data::model::StepLoop {
+            base: orbit_data::model::StepBase {
+                id: "loop".into(),
+                name: "loop".into(),
+                disabled: None,
+            },
+            count: 2,
+            children: vec![step("r-inner")],
+        })];
+        assert!(steps_reference_request(&steps, "r-inner"));
+        assert!(!steps_reference_request(&steps, "r-other"));
+    }
+
+    #[test]
+    fn deleting_a_request_undoes_by_restoring_entity_and_placement() {
+        let existing = vd::normalize_request(&json!({
+            "name": "login", "method": "GET", "url": "https://api.x.com/login"
+        }))
+        .unwrap();
+        let delete = Prepared {
+            scope: "request",
+            title: "Delete request: login".into(),
+            target: "Request login".into(),
+            action: ProposalAction::DeleteRequest {
+                request_id: existing.id().to_string(),
+            },
+            before: Some(serde_json::to_value(&existing).unwrap()),
+            after: Value::Null,
+            op: WriteOp::DeleteRequest {
+                id: existing.id().to_string(),
+                collection_id: Some("c1".into()),
+                parent_id: Some("f1".into()),
+            },
+        };
+        match TauriToolHost::undo_for(&delete, None).unwrap() {
+            UndoOp::RestoreDeletedRequest {
+                request,
+                collection_id,
+                parent_id,
+            } => {
+                assert_eq!(request.id(), existing.id());
+                assert_eq!(collection_id.as_deref(), Some("c1"));
+                assert_eq!(parent_id.as_deref(), Some("f1"));
+            }
+            _ => panic!("deleting a request must undo by restoring it with its tree placement"),
+        }
+        let scenario = Scenario {
+            id: "sc1".into(),
+            name: "login flow".into(),
+            workspace_id: "ws-test".into(),
+            description: None,
+            steps: Vec::new(),
+            folder_id: None,
+            priority: None,
+            env_id: None,
+            data_set_id: None,
+            use_data_set: None,
+            iterations: None,
+            on_error: None,
+            record_request_details: None,
+        };
+        let delete_scenario = Prepared {
+            scope: "scenario",
+            title: "Delete scenario: login flow".into(),
+            target: "Scenario login flow".into(),
+            action: ProposalAction::DeleteScenario {
+                scenario_id: "sc1".into(),
+            },
+            before: Some(serde_json::to_value(&scenario).unwrap()),
+            after: Value::Null,
+            op: WriteOp::DeleteScenario("sc1".into()),
+        };
+        match TauriToolHost::undo_for(&delete_scenario, None).unwrap() {
+            UndoOp::RestoreScenario(restored) => assert_eq!(restored.id, "sc1"),
+            _ => panic!("deleting a scenario must undo by restoring it"),
+        }
     }
 }
