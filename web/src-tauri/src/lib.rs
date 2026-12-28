@@ -257,6 +257,7 @@ pub fn run() {
             // Export
             commands::export::export_request,
             commands::export::export_collection,
+            commands::export::preview_export_collection,
             // Data (authoritative store, snapshot sync + direct export query; module commands + optimistic lock)
             commands::data::data_load_snapshot,
             commands::data::data_save_snapshot,

@@ -1,16 +1,20 @@
 //! ApiSpec -> OpenAPI 3.0 / Swagger 2.0 document export
 
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 use super::super::ir::{
-    ApiSpec, AuthSpec, EndpointSpec, ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION,
+    ApiSpec, AuthSpec, EndpointSpec, ExportIssue, ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION,
     ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
     ORBIT_REQUEST_EXTENSION,
 };
+use super::shared::is_http_method;
 use super::ExportError;
 use crate::model::request::RequestSpec;
 
 /// Extract the common origin (scheme://host[:port]) from endpoint urls and strip it to a relative path.
+/// A leading app variable such as `{{base_url}}/api/login` also counts as an origin, so the
+/// exported OpenAPI path stays `/api/login` and the variable becomes a server URL.
 /// Returns (Some(origin), path) when all endpoints share the same origin; otherwise (None, url as-is).
 fn split_origin(spec: &ApiSpec) -> (Option<String>, Vec<(String, String)>) {
     let first = spec.endpoints.iter().find_map(|ep| {
@@ -18,7 +22,7 @@ fn split_origin(spec: &ApiSpec) -> (Option<String>, Vec<(String, String)>) {
         if u.starts_with("http://") || u.starts_with("https://") {
             origin_of(&u).map(|o| (o, u))
         } else {
-            None
+            template_origin_of(&u).map(|o| (o, u))
         }
     });
     let mut paths = Vec::new();
@@ -37,6 +41,68 @@ fn split_origin(spec: &ApiSpec) -> (Option<String>, Vec<(String, String)>) {
         paths.push((ep.name.clone(), path));
     }
     (origin, paths)
+}
+
+/// Leading app-variable origin, e.g. `{{base_url}}/api/login` -> `Some("{{base_url}}")`.
+/// Only accepted when the variable is followed by `/`, a query string or the end of the URL.
+fn template_origin_of(url: &str) -> Option<String> {
+    if !url.starts_with("{{") {
+        return None;
+    }
+    let end = url.find("}}")? + 2;
+    let rest = &url[end..];
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
+        Some(url[..end].to_string())
+    } else {
+        None
+    }
+}
+
+/// Convert Orbit app variables (`{{name}}`) into OpenAPI server URL variables (`{name}`).
+fn oas3_server_url(origin: &str) -> String {
+    let mut out = String::with_capacity(origin.len());
+    let mut rest = origin;
+    while let Some(start) = rest.find("{{") {
+        let Some(rel_end) = rest[start + 2..].find("}}") else {
+            break;
+        };
+        let name_end = start + 2 + rel_end;
+        let name = &rest[start + 2..name_end];
+        out.push_str(&rest[..start]);
+        if !name.is_empty() && !name.contains('{') && !name.contains('}') {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        } else {
+            out.push_str(&rest[start..name_end + 2]);
+        }
+        rest = &rest[name_end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Server variable definitions for `{name}` placeholders in the server URL.
+fn oas3_server_variables(url: &str, spec: &ApiSpec) -> Map<String, Value> {
+    let mut vars = Map::new();
+    let mut rest = url;
+    while let Some(start) = rest.find('{') {
+        let Some(rel_end) = rest[start + 1..].find('}') else {
+            break;
+        };
+        let name = &rest[start + 1..start + 1 + rel_end];
+        if !name.is_empty() && !name.contains('{') {
+            let default = spec
+                .variables
+                .get(name)
+                .or_else(|| spec.global_variables.get(name))
+                .cloned()
+                .unwrap_or_default();
+            vars.insert(name.to_string(), json!({ "default": default }));
+        }
+        rest = &rest[start + 1 + rel_end + 1..];
+    }
+    vars
 }
 
 fn origin_of(url: &str) -> Option<String> {
@@ -79,6 +145,9 @@ fn orbit_meta(spec: &ApiSpec) -> Value {
     }
     if !spec.global_variables.is_empty() {
         meta.insert("globalVariables".into(), json!(spec.global_variables));
+    }
+    if !spec.environments.is_empty() {
+        meta.insert("environments".into(), json!(spec.environments));
     }
     if !spec.models.is_empty() {
         meta.insert("models".into(), json!(spec.models));
@@ -269,7 +338,14 @@ pub(crate) fn to_openapi3(spec: &ApiSpec) -> Result<String, ExportError> {
         }),
     );
     if let Some(o) = &origin {
-        doc.insert("servers".into(), json!([{ "url": o }]));
+        let server_url = oas3_server_url(o);
+        let mut server = Map::new();
+        server.insert("url".into(), json!(server_url));
+        let variables = oas3_server_variables(&server_url, spec);
+        if !variables.is_empty() {
+            server.insert("variables".into(), Value::Object(variables));
+        }
+        doc.insert("servers".into(), json!([Value::Object(server)]));
     }
     // roundtrip: 3.1 webhooks restored as-is
     if let Some(w) = spec.raw.get("webhooks") {
@@ -434,6 +510,51 @@ fn value_to_schema(v: &Value) -> Value {
         Value::Bool(_) => json!({ "type": "boolean", "example": v }),
         Value::Null => json!({ "type": "object", "example": v }),
     }
+}
+
+/// Format-specific export diagnostics for OpenAPI 3 / Swagger 2.
+///
+/// Paths are keyed by `path` + lowercased `method` in the generated document, so endpoints that
+/// collide overwrite each other; query strings, non-standard methods and non-slash paths also
+/// make the generated document invalid or un-reimportable.
+pub(crate) fn diagnose(spec: &ApiSpec) -> Vec<Vec<ExportIssue>> {
+    let (_origin, names) = split_origin(spec);
+    let mut out: Vec<Vec<ExportIssue>> = vec![Vec::new(); spec.endpoints.len()];
+    let mut by_key: HashMap<(String, String), Vec<usize>> = HashMap::new();
+
+    for (i, ep) in spec.endpoints.iter().enumerate() {
+        let path = names.get(i).map(|(_, p)| p.clone()).unwrap_or_default();
+        let method = endpoint_method(ep).to_lowercase();
+
+        by_key
+            .entry((path.clone(), method.clone()))
+            .or_default()
+            .push(i);
+
+        if path.contains('?') {
+            out[i].push(ExportIssue::warning("path_with_query", path.clone()));
+        }
+        // `{{var}}/...` is an intentional variable-origin URL, not a malformed path.
+        if !path.starts_with('/') && template_origin_of(&path).is_none() {
+            out[i].push(ExportIssue::warning("invalid_path", path.clone()));
+        }
+        if !is_http_method(&method) {
+            out[i].push(ExportIssue::warning(
+                "non_standard_method",
+                method.to_uppercase(),
+            ));
+        }
+    }
+
+    for ((path, method), indexes) in by_key {
+        if indexes.len() > 1 {
+            let detail = format!("{} {}", method.to_uppercase(), path);
+            for i in indexes {
+                out[i].push(ExportIssue::error("duplicate_operation", detail.clone()));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

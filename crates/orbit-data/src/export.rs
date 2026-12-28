@@ -11,10 +11,13 @@
 use std::collections::{HashMap, HashSet};
 
 use orbit_config::exchange::{
-    ApiSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_EXTENSION,
+    ApiSpec, EndpointSpec, EnvironmentSpec, ExportIssue, ModelSpec, ResponseSpec,
+    ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_EXTENSION,
 };
 use orbit_config::{HttpRequestConfig, RequestSpec};
 use serde_json::{json, Map, Value};
+
+use serde::Serialize;
 
 use crate::error::DataError;
 use crate::model::{
@@ -407,6 +410,18 @@ pub fn export_document(
             spec.global_variables = data.legacy_global_variables.clone();
         }
     }
+    if let Some(ws_id) = workspace_id.as_deref() {
+        spec.environments = data
+            .environments
+            .iter()
+            .filter(|e| e.workspace_id == ws_id)
+            .map(|e| EnvironmentSpec {
+                name: e.name.clone(),
+                variables: e.variables.clone(),
+                secrets: e.secrets.clone(),
+            })
+            .collect();
+    }
     attach_mocks(
         &mut spec,
         &requests,
@@ -475,4 +490,238 @@ fn url_path(url: &str) -> String {
             None => "/".to_string(),
         }
     }
+}
+
+// ─── Export preview / diagnostics ─────────────────────────────
+
+/// One endpoint row in the export preview (including endpoints that would be skipped).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreviewEndpoint {
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub protocol: String,
+    pub group: String,
+    /// Whether the endpoint is included in the exported document.
+    pub included: bool,
+    pub issues: Vec<ExportIssue>,
+}
+
+/// Result of checking an export range before generating the document.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreview {
+    pub format: String,
+    pub title: String,
+    pub endpoints: Vec<ExportPreviewEndpoint>,
+    pub total: usize,
+    pub exportable: usize,
+    /// Number of `error` issues across all endpoints.
+    pub error_count: usize,
+    /// Number of `warning` issues across all endpoints.
+    pub warning_count: usize,
+}
+
+struct ScopeEntry<'a> {
+    request_id: &'a str,
+    request: Option<&'a ApiRequest>,
+    breadcrumb: Vec<String>,
+}
+
+/// Collect every request node in the export scope (including non-HTTP requests and dangling
+/// references) so the preview can report what would be skipped.
+fn collect_scope_entries<'a>(data: &'a PersistedData, range: &ExportRange) -> Vec<ScopeEntry<'a>> {
+    let mut out = Vec::new();
+
+    if let Some(ws_id) = &range.workspace_id {
+        if range.collection_id.is_empty() {
+            for col in data.collections.iter().filter(|c| &c.workspace_id == ws_id) {
+                walk_scope(&col.items, &data.requests, &[], &mut out);
+            }
+            return out;
+        }
+    }
+
+    let Some(col) = data
+        .collections
+        .iter()
+        .find(|c| c.id == range.collection_id)
+    else {
+        return out;
+    };
+    match &range.item_id {
+        None => walk_scope(&col.items, &data.requests, &[], &mut out),
+        Some(item_id) => {
+            let Some(chain) = find_chain(&col.items, item_id) else {
+                return out;
+            };
+            match chain.last() {
+                Some(CollectionItem::Request { request_id, .. })
+                | Some(CollectionItem::GrpcRpc { request_id, .. }) => {
+                    out.push(ScopeEntry {
+                        request_id,
+                        request: data.requests.get(request_id),
+                        breadcrumb: ancestor_folders(&chain),
+                    });
+                }
+                Some(CollectionItem::Folder { items, name, .. }) => {
+                    let mut crumb = ancestor_folders(&chain);
+                    crumb.push(name.clone());
+                    walk_scope(items, &data.requests, &crumb, &mut out);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn walk_scope<'a>(
+    items: &'a [CollectionItem],
+    requests: &'a HashMap<String, ApiRequest>,
+    crumb: &[String],
+    out: &mut Vec<ScopeEntry<'a>>,
+) {
+    for it in items {
+        match it {
+            CollectionItem::Request { request_id, .. }
+            | CollectionItem::GrpcRpc { request_id, .. } => {
+                out.push(ScopeEntry {
+                    request_id,
+                    request: requests.get(request_id),
+                    breadcrumb: crumb.to_vec(),
+                });
+            }
+            CollectionItem::Folder {
+                items: sub, name, ..
+            } => {
+                let mut c = crumb.to_vec();
+                c.push(name.clone());
+                walk_scope(sub, requests, &c, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn request_url(req: &ApiRequest) -> String {
+    match req {
+        ApiRequest::Http(r) => r.url.clone(),
+        ApiRequest::Ws(r) => r.url.clone(),
+        ApiRequest::Grpc(r) => r.url.clone(),
+        ApiRequest::Tcp(r) => r.url.clone(),
+        ApiRequest::Udp(r) => r.url.clone(),
+        ApiRequest::Sse(r) => r.url.clone(),
+        ApiRequest::Graphql(r) => r.url.clone(),
+        ApiRequest::Plugin(r) => r.url.clone(),
+    }
+}
+
+/// Preview an export range: lists every endpoint in scope, flags those that would be dropped or
+/// corrupted, and explains each issue (used by the export preview dialog).
+pub fn preview_document(
+    snapshot: &Snapshot,
+    format: &str,
+    title: &str,
+    range: &ExportRange,
+) -> Result<ExportPreview, DataError> {
+    let data = &snapshot.data;
+    let entries = collect_scope_entries(data, range);
+
+    let mut http_requests: Vec<ExportRequest> = Vec::new();
+    for entry in &entries {
+        if let Some(req) = entry.request {
+            if req.protocol() == "http" {
+                http_requests.push(ExportRequest {
+                    request: req.clone(),
+                    breadcrumb: entry.breadcrumb.clone(),
+                });
+            }
+        }
+    }
+    let models = collect_referenced_models(&http_requests, &data.models);
+    let spec = build_api_spec(title, &http_requests, &models);
+    let mut issues_by_http = orbit_config::exchange::diagnose_export(format, &spec)
+        .map_err(|e| DataError::Validation(e.to_string()))?;
+    for (i, item) in http_requests.iter().enumerate() {
+        if let ApiRequest::Http(h) = &item.request {
+            if h.url.trim().is_empty() {
+                issues_by_http[i].push(ExportIssue::warning("empty_url", ""));
+            }
+        }
+    }
+
+    let mut endpoints = Vec::with_capacity(entries.len());
+    let mut http_idx = 0usize;
+    let mut exportable = 0usize;
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+
+    for entry in entries {
+        let mut count_issues = |issues: &[ExportIssue]| {
+            error_count += issues.iter().filter(|i| i.severity == "error").count();
+            warning_count += issues.iter().filter(|i| i.severity == "warning").count();
+        };
+        match entry.request {
+            Some(req) if req.protocol() == "http" => {
+                let ApiRequest::Http(h) = req else {
+                    unreachable!()
+                };
+                let issues = issues_by_http.get(http_idx).cloned().unwrap_or_default();
+                http_idx += 1;
+                count_issues(&issues);
+                exportable += 1;
+                endpoints.push(ExportPreviewEndpoint {
+                    name: req.name().to_string(),
+                    method: h.method.clone(),
+                    url: h.url.clone(),
+                    protocol: "http".into(),
+                    group: entry.breadcrumb.join(" / "),
+                    included: true,
+                    issues,
+                });
+            }
+            Some(req) => {
+                let protocol = req.protocol().to_string();
+                let issues = vec![ExportIssue::error("unsupported_protocol", protocol.clone())];
+                count_issues(&issues);
+                endpoints.push(ExportPreviewEndpoint {
+                    name: req.name().to_string(),
+                    method: String::new(),
+                    url: request_url(req),
+                    protocol,
+                    group: entry.breadcrumb.join(" / "),
+                    included: false,
+                    issues,
+                });
+            }
+            None => {
+                let issues = vec![ExportIssue::error(
+                    "missing_request",
+                    entry.request_id.to_string(),
+                )];
+                count_issues(&issues);
+                endpoints.push(ExportPreviewEndpoint {
+                    name: String::new(),
+                    method: String::new(),
+                    url: String::new(),
+                    protocol: "unknown".into(),
+                    group: entry.breadcrumb.join(" / "),
+                    included: false,
+                    issues,
+                });
+            }
+        }
+    }
+
+    Ok(ExportPreview {
+        format: format.to_string(),
+        title: title.to_string(),
+        total: endpoints.len(),
+        exportable,
+        error_count,
+        warning_count,
+        endpoints,
+    })
 }

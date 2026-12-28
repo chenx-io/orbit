@@ -7,6 +7,7 @@ import {
   Boxes,
   Copy,
   Download,
+  Eye,
   FolderOpen,
   Globe,
   History,
@@ -31,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -45,11 +47,14 @@ import { defaultFileName, type ExportSpec } from "@/lib/exporters";
 import { sniffImportFormat } from "@/lib/importSniff";
 import {
   exportCollection,
+  previewExport,
   isTauri,
   parseImport,
   readTextFile,
   writeExportFile,
+  type ExportPreviewResult,
 } from "@/lib/bridge";
+import { ExportPreviewView } from "@/components/export/ExportPreviewView";
 import { MenuBar } from "./MenuBar";
 
 const WS_SPECS: { value: ExportSpec; labelKey: string; icon: SimpleIcon }[] = [
@@ -77,6 +82,9 @@ export function WorkspacePicker() {
   const addModel = useAppStore((s) => s.addModel);
   const updateModel = useAppStore((s) => s.updateModel);
   const updateGlobalVariables = useAppStore((s) => s.updateGlobalVariables);
+  const addEnvironment = useAppStore((s) => s.addEnvironment);
+  const updateEnvironment = useAppStore((s) => s.updateEnvironment);
+  const setActiveEnv = useAppStore((s) => s.setActiveEnv);
 
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
@@ -92,6 +100,9 @@ export function WorkspacePicker() {
   const [exportSpec, setExportSpec] = useState<ExportSpec>("openapi");
   const [exportFormat, setExportFormat] = useState<"json" | "yaml">("json");
   const [exporting, setExporting] = useState(false);
+  const [exportPreview, setExportPreview] =
+    useState<ExportPreviewResult | null>(null);
+  const [exportPreviewLoading, setExportPreviewLoading] = useState(false);
   /** Workspace-level import state */
   const [importing, setImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -189,12 +200,35 @@ export function WorkspacePicker() {
         toast.success(t("export.success", fileName));
       }
       setExportWs(null);
+      setExportPreview(null);
     } catch (e) {
       toast.error(
         t("export.failed", e instanceof Error ? e.message : String(e)),
       );
     } finally {
       setExporting(false);
+    }
+  };
+
+  const doWorkspacePreview = async () => {
+    if (!exportWs) return;
+    setExportPreviewLoading(true);
+    try {
+      const ws = workspaces.find((w) => w.id === exportWs);
+      const result = await previewExport(
+        exportSpec,
+        ws?.name ?? "workspace",
+        "",
+        undefined,
+        exportWs,
+      );
+      setExportPreview(result);
+    } catch (e) {
+      toast.error(
+        t("export.preview.failed", e instanceof Error ? e.message : String(e)),
+      );
+    } finally {
+      setExportPreviewLoading(false);
     }
   };
 
@@ -232,6 +266,18 @@ export function WorkspacePicker() {
       if (Object.keys(importedVars).length > 0) {
         updateGlobalVariables(importedVars);
       }
+      // Restore environments carried by the exported document into the new workspace.
+      let firstEnvId: string | null = null;
+      for (const importedEnv of result.environments ?? []) {
+        if (!importedEnv?.name) continue;
+        const envId = addEnvironment(importedEnv.name);
+        if (!firstEnvId) firstEnvId = envId;
+        updateEnvironment(envId, {
+          variables: importedEnv.variables ?? {},
+          secrets: importedEnv.secrets ?? {},
+        });
+      }
+      if (firstEnvId) setActiveEnv(firstEnvId);
 
       const colName =
         fmt === "postman"
@@ -636,99 +682,145 @@ export function WorkspacePicker() {
       {/* Workspace-level export dialog */}
       <Dialog
         open={exportWs !== null}
-        onOpenChange={(o) => !o && setExportWs(null)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setExportWs(null);
+            setExportPreview(null);
+          }
+        }}
       >
-        <DialogContent className="max-w-sm">
+        <DialogContent
+          className={
+            exportPreview ? "max-w-2xl max-h-[88vh] flex flex-col" : "max-w-sm"
+          }
+        >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Download className="h-4 w-4 text-primary" />
-              {t("workspace.exportWs")}
+              {exportPreview ? (
+                <Eye className="h-4 w-4 text-primary" />
+              ) : (
+                <Download className="h-4 w-4 text-primary" />
+              )}
+              {exportPreview
+                ? t("export.preview.title")
+                : t("workspace.exportWs")}
               {exportWs && (
                 <span className="truncate text-sm font-normal text-muted-foreground">
                   {workspaces.find((w) => w.id === exportWs)?.name}
                 </span>
               )}
             </DialogTitle>
+            {exportPreview && (
+              <DialogDescription>{t("export.preview.desc")}</DialogDescription>
+            )}
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <div className="text-xs text-muted-foreground">
-                {t("export.spec")}
+          {exportPreview ? (
+            <ExportPreviewView
+              preview={exportPreview}
+              onBack={() => setExportPreview(null)}
+              onExport={doWorkspaceExport}
+              exporting={exporting}
+            />
+          ) : (
+            <>
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <div className="text-xs text-muted-foreground">
+                    {t("export.spec")}
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {WS_SPECS.map((s) => {
+                      const active = exportSpec === s.value;
+                      return (
+                        <button
+                          key={s.value}
+                          type="button"
+                          onClick={() => setExportSpec(s.value)}
+                          className={cn(
+                            "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                            active
+                              ? "border-primary bg-primary/10 text-foreground"
+                              : "border-border text-muted-foreground hover:bg-accent/10",
+                          )}
+                        >
+                          <BrandIcon
+                            icon={s.icon}
+                            className="h-3.5 w-3.5 shrink-0"
+                          />
+                          {t(s.labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-xs text-muted-foreground">
+                    {t("export.fileFormat")}
+                  </div>
+                  <div className="flex gap-1.5">
+                    {(["json", "yaml"] as const).map((f) => {
+                      const active = exportFormat === f;
+                      return (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setExportFormat(f)}
+                          className={cn(
+                            "flex-1 rounded-md border px-2.5 py-1.5 text-xs font-medium uppercase transition-colors",
+                            active
+                              ? "border-primary bg-primary/10 text-foreground"
+                              : "border-border text-muted-foreground hover:bg-accent/10",
+                          )}
+                        >
+                          {f}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
-              <div className="flex flex-col gap-1">
-                {WS_SPECS.map((s) => {
-                  const active = exportSpec === s.value;
-                  return (
-                    <button
-                      key={s.value}
-                      type="button"
-                      onClick={() => setExportSpec(s.value)}
-                      className={cn(
-                        "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-                        active
-                          ? "border-primary bg-primary/10 text-foreground"
-                          : "border-border text-muted-foreground hover:bg-accent/10",
-                      )}
-                    >
-                      <BrandIcon
-                        icon={s.icon}
-                        className="h-3.5 w-3.5 shrink-0"
-                      />
-                      {t(s.labelKey)}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <div className="text-xs text-muted-foreground">
-                {t("export.fileFormat")}
-              </div>
-              <div className="flex gap-1.5">
-                {(["json", "yaml"] as const).map((f) => {
-                  const active = exportFormat === f;
-                  return (
-                    <button
-                      key={f}
-                      type="button"
-                      onClick={() => setExportFormat(f)}
-                      className={cn(
-                        "flex-1 rounded-md border px-2.5 py-1.5 text-xs font-medium uppercase transition-colors",
-                        active
-                          ? "border-primary bg-primary/10 text-foreground"
-                          : "border-border text-muted-foreground hover:bg-accent/10",
-                      )}
-                    >
-                      {f}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-          <DialogFooter className="gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setExportWs(null)}
-              disabled={exporting}
-            >
-              {t("common.cancel")}
-            </Button>
-            <Button
-              size="sm"
-              onClick={doWorkspaceExport}
-              disabled={exporting}
-              className="gap-1.5"
-            >
-              {exporting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              {t("export.button")}
-            </Button>
-          </DialogFooter>
+              <DialogFooter className="gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={doWorkspacePreview}
+                  disabled={exporting || exportPreviewLoading}
+                  className="mr-auto gap-1.5"
+                >
+                  {exportPreviewLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                  {t("export.preview.button")}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setExportWs(null);
+                    setExportPreview(null);
+                  }}
+                  disabled={exporting}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={doWorkspaceExport}
+                  disabled={exporting}
+                  className="gap-1.5"
+                >
+                  {exporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  {t("export.button")}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </div>

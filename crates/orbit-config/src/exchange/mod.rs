@@ -21,8 +21,8 @@ mod shell;
 
 pub use endpoint::{ImportParseResult, ImportedEndpoint, ImportedResponse, ImportedSchema};
 pub use ir::{
-    ApiSpec, AuthSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION,
-    ORBIT_EXPORT_VERSION, ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION,
+    ApiSpec, AuthSpec, EndpointSpec, EnvironmentSpec, ExportIssue, ModelSpec, ResponseSpec,
+    ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION, ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION,
     ORBIT_REQUEST_DOC_EXTENSION, ORBIT_REQUEST_EXTENSION,
 };
 
@@ -129,6 +129,28 @@ pub fn import_scenario(format: &str, input: &str) -> Result<TestPlan, ImportErro
 /// Collection-level export: ApiSpec -> document (openapi / swagger / postman)
 pub fn export(format: &str, spec: &ApiSpec) -> Result<String, ExportError> {
     exporter(format)?.export(spec)
+}
+
+/// Collection-level export diagnostics: returns one issue list per endpoint (aligned by index).
+/// Format-specific checks that would drop or corrupt an endpoint during export live here.
+pub fn diagnose_export(format: &str, spec: &ApiSpec) -> Result<Vec<Vec<ExportIssue>>, ExportError> {
+    match format {
+        "openapi" | "swagger" => {
+            let _ = exporter(format)?;
+            Ok(openapi::diagnose(spec))
+        }
+        "postman" => {
+            let _ = exporter(format)?;
+            Ok(vec![Vec::new(); spec.endpoints.len()])
+        }
+        other => {
+            let _ = exporter(other)?;
+            Err(ExportError::Unsupported(format!(
+                "{} does not support collection-level export preview",
+                other
+            )))
+        }
+    }
 }
 
 /// Request-level export: EndpointSpec -> command/code (curl / wget / fetch ...)

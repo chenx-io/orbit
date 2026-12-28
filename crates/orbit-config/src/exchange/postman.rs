@@ -12,9 +12,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
 use super::ir::{
-    ApiSpec, AuthSpec, EndpointSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION,
-    ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
-    ORBIT_REQUEST_EXTENSION,
+    ApiSpec, AuthSpec, EndpointSpec, EnvironmentSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION,
+    ORBIT_EXPORT_VERSION, ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION,
+    ORBIT_REQUEST_DOC_EXTENSION, ORBIT_REQUEST_EXTENSION,
 };
 use super::{ExportError, ExportFormat, ImportError, ImportFormat};
 use crate::model::request::{GraphqlConfig, HttpRequestConfig, RequestSpec};
@@ -53,6 +53,11 @@ impl ImportFormat for PostmanImporter {
                     serde_json::from_value::<HashMap<String, String>>(globals.clone()).ok()
                 })
                 .unwrap_or_default();
+            if let Some(envs) = meta.get("environments") {
+                if let Ok(parsed) = serde_json::from_value::<Vec<EnvironmentSpec>>(envs.clone()) {
+                    spec.environments = parsed;
+                }
+            }
             if let Some(models) = meta.get("models") {
                 if let Ok(parsed) =
                     serde_json::from_value::<Vec<super::ir::ModelSpec>>(models.clone())
@@ -107,6 +112,9 @@ impl ExportFormat for PostmanImporter {
         }
         if !spec.global_variables.is_empty() {
             meta.insert("globalVariables".into(), json!(spec.global_variables));
+        }
+        if !spec.environments.is_empty() {
+            meta.insert("environments".into(), json!(spec.environments));
         }
         if !spec.models.is_empty() {
             meta.insert("models".into(), json!(spec.models));

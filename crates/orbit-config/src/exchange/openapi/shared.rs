@@ -3,9 +3,9 @@
 use serde_json::{Map, Value};
 
 use super::super::ir::{
-    ApiSpec, AuthSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION,
-    ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
-    ORBIT_REQUEST_EXTENSION,
+    ApiSpec, AuthSpec, EndpointSpec, EnvironmentSpec, ModelSpec, ResponseSpec,
+    ORBIT_EXPORT_EXTENSION, ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION,
+    ORBIT_REQUEST_DOC_EXTENSION, ORBIT_REQUEST_EXTENSION,
 };
 use std::collections::HashMap;
 
@@ -22,6 +22,11 @@ pub(crate) fn read_orbit_meta(spec: &mut ApiSpec, doc: &Value) {
         .get("globalVariables")
         .and_then(|globals| serde_json::from_value::<HashMap<String, String>>(globals.clone()).ok())
         .unwrap_or_default();
+    if let Some(envs) = meta.get("environments") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<EnvironmentSpec>>(envs.clone()) {
+            spec.environments = parsed;
+        }
+    }
     if let Some(models) = meta.get("models") {
         if let Ok(parsed) = serde_json::from_value::<Vec<ModelSpec>>(models.clone()) {
             spec.models = parsed;

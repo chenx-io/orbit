@@ -309,3 +309,247 @@ fn export_document_openapi_contains_model_ref_and_scripts() {
     // Response example preserved
     assert!(out.contains("\"id\": 1"), "response example missing: {out}");
 }
+
+fn http_req(id: &str, name: &str, method: &str, url: &str) -> ApiRequest {
+    ApiRequest::Http(HttpRequest {
+        id: id.into(),
+        name: name.into(),
+        protocol: Some("http".into()),
+        method: method.into(),
+        url: url.into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn preview_flags_problematic_endpoints_per_format() {
+    let mut requests = std::collections::HashMap::new();
+    requests.insert(
+        "r1".into(),
+        http_req("r1", "normal", "GET", "https://api.example.com/a"),
+    );
+    requests.insert(
+        "r2".into(),
+        http_req("r2", "dup-1", "GET", "https://api.example.com/dup"),
+    );
+    requests.insert(
+        "r3".into(),
+        http_req("r3", "dup-2", "GET", "https://api.example.com/dup"),
+    );
+    requests.insert(
+        "r4".into(),
+        http_req("r4", "with-query", "GET", "https://api.example.com/q?x=1"),
+    );
+    requests.insert(
+        "r5".into(),
+        http_req(
+            "r5",
+            "custom-method",
+            "PURGE",
+            "https://api.example.com/custom",
+        ),
+    );
+    requests.insert(
+        "r6".into(),
+        http_req("r6", "relative-url", "GET", "{{base_url}}/rel"),
+    );
+    requests.insert("r7".into(), http_req("r7", "empty-url", "GET", ""));
+    requests.insert(
+        "r9".into(),
+        http_req("r9", "plain-relative", "GET", "api/login"),
+    );
+    requests.insert(
+        "r8".into(),
+        ApiRequest::Ws(orbit_data::WsRequest {
+            id: "r8".into(),
+            name: "ws skip".into(),
+            protocol: "websocket".into(),
+            url: "ws://localhost/ws".into(),
+            headers: vec![],
+            messages: vec![],
+            close_after: None,
+            prereq_script: None,
+            postreq_script: None,
+            pre_resolve_actions: vec![],
+            pre_actions: vec![],
+            post_actions: vec![],
+        }),
+    );
+    let mut items = vec![];
+    for (node, req) in [
+        ("i1", "r1"),
+        ("i2", "r2"),
+        ("i3", "r3"),
+        ("i4", "r4"),
+        ("i5", "r5"),
+        ("i6", "r6"),
+        ("i7", "r7"),
+        ("i8", "r8"),
+        ("i9", "missing"),
+        ("i10", "r9"),
+    ] {
+        items.push(orbit_data::CollectionItem::Request {
+            id: node.into(),
+            request_id: req.into(),
+        });
+    }
+    let data = orbit_data::PersistedData {
+        collections: vec![orbit_data::Collection {
+            id: "c1".into(),
+            name: "Demo".into(),
+            workspace_id: "ws-default".into(),
+            kind: None,
+            grpc: None,
+            connection: None,
+            items,
+        }],
+        requests,
+        ..Default::default()
+    };
+    let snap = Snapshot {
+        schema_version: 1,
+        saved_at: 0,
+        source: "test".into(),
+        sync: orbit_data::SyncInfo {
+            remote_url: None,
+            last_synced_at: None,
+        },
+        data,
+    };
+    let range = orbit_data::ExportRange {
+        collection_id: "c1".into(),
+        workspace_id: None,
+        item_id: None,
+    };
+
+    // OpenAPI: detects duplicate path+method, query path, non-standard method, invalid path,
+    // empty URL, non-HTTP protocol and dangling request references.
+    let preview = orbit_data::preview_document(&snap, "openapi", "Demo", &range).unwrap();
+    assert_eq!(preview.total, 10);
+    assert_eq!(preview.exportable, 8);
+    let by_name = |name: &str| {
+        preview
+            .endpoints
+            .iter()
+            .find(|ep| ep.name == name)
+            .unwrap_or_else(|| panic!("missing endpoint {name}"))
+    };
+    let codes = |name: &str| -> Vec<String> {
+        by_name(name)
+            .issues
+            .iter()
+            .map(|i| i.code.clone())
+            .collect()
+    };
+    assert!(codes("normal").is_empty());
+    assert!(codes("dup-1").contains(&"duplicate_operation".to_string()));
+    assert!(codes("dup-2").contains(&"duplicate_operation".to_string()));
+    assert!(codes("with-query").contains(&"path_with_query".to_string()));
+    assert!(codes("custom-method").contains(&"non_standard_method".to_string()));
+    // `{{base_url}}/rel` is a valid variable-origin URL; only a path without any origin
+    // and without a leading slash is flagged.
+    assert!(codes("relative-url").is_empty());
+    assert!(codes("plain-relative").contains(&"invalid_path".to_string()));
+    assert!(codes("empty-url").contains(&"empty_url".to_string()));
+    assert!(codes("ws skip").contains(&"unsupported_protocol".to_string()));
+    assert!(!by_name("ws skip").included);
+    let missing = preview
+        .endpoints
+        .iter()
+        .find(|ep| !ep.included && ep.protocol == "unknown")
+        .unwrap();
+    assert_eq!(missing.issues[0].code, "missing_request");
+    assert_eq!(preview.error_count, 4);
+    assert_eq!(preview.warning_count, 4);
+
+    // Postman keeps duplicate paths/query/custom methods/relative URLs; only skipped endpoints
+    // (non-HTTP + missing request) are flagged.
+    let postman = orbit_data::preview_document(&snap, "postman", "Demo", &range).unwrap();
+    assert_eq!(postman.total, 10);
+    assert_eq!(postman.exportable, 8);
+    let p_ep = |name: &str| postman.endpoints.iter().find(|ep| ep.name == name).unwrap();
+    assert!(p_ep("dup-1").issues.is_empty());
+    assert!(p_ep("with-query").issues.is_empty());
+    assert!(p_ep("custom-method").issues.is_empty());
+    assert!(p_ep("relative-url").issues.is_empty());
+    assert!(p_ep("plain-relative").issues.is_empty());
+    assert_eq!(postman.error_count, 2);
+    assert_eq!(postman.warning_count, 1); // empty URL only
+
+    // Unsupported preview format is rejected.
+    assert!(orbit_data::preview_document(&snap, "curl", "Demo", &range).is_err());
+}
+
+#[test]
+fn export_variable_base_url_as_server_and_no_warning() {
+    let data = orbit_data::PersistedData {
+        global_variables_by_workspace: std::collections::HashMap::from([(
+            "ws-default".to_string(),
+            std::collections::HashMap::from([(
+                "base_url".to_string(),
+                "https://api.example.com".to_string(),
+            )]),
+        )]),
+        collections: vec![orbit_data::Collection {
+            id: "c1".into(),
+            name: "Demo".into(),
+            workspace_id: "ws-default".into(),
+            kind: None,
+            grpc: None,
+            connection: None,
+            items: vec![orbit_data::CollectionItem::Request {
+                id: "i1".into(),
+                request_id: "r1".into(),
+            }],
+        }],
+        requests: std::collections::HashMap::from([(
+            "r1".to_string(),
+            http_req("r1", "Login", "POST", "{{base_url}}/api/login"),
+        )]),
+        ..Default::default()
+    };
+    let snap = Snapshot {
+        schema_version: 1,
+        saved_at: 0,
+        source: "test".into(),
+        sync: orbit_data::SyncInfo {
+            remote_url: None,
+            last_synced_at: None,
+        },
+        data,
+    };
+    let range = orbit_data::ExportRange {
+        collection_id: "c1".into(),
+        workspace_id: None,
+        item_id: None,
+    };
+
+    // Preview: a variable-origin URL is NOT flagged.
+    let preview = orbit_data::preview_document(&snap, "openapi", "Demo", &range).unwrap();
+    assert!(
+        preview.endpoints[0].issues.is_empty(),
+        "{:?}",
+        preview.endpoints[0].issues
+    );
+
+    // OpenAPI 3: variable becomes a server URL variable, path is /api/login.
+    let out = orbit_data::export_document(&snap, "openapi", "Demo", &range).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["servers"][0]["url"], "{base_url}");
+    assert_eq!(
+        doc["servers"][0]["variables"]["base_url"]["default"],
+        "https://api.example.com"
+    );
+    assert!(doc["paths"]["/api/login"].is_object(), "{out}");
+    // Import roundtrip restores the original variable URL.
+    let imported = orbit_config::exchange::import_endpoints("openapi", &out).unwrap();
+    assert_eq!(imported.endpoints[0].url, "{{base_url}}/api/login");
+
+    // Swagger 2: host keeps the variable and path is /api/login.
+    let sw = orbit_data::export_document(&snap, "swagger", "Demo", &range).unwrap();
+    let sw_doc: serde_json::Value = serde_json::from_str(&sw).unwrap();
+    assert_eq!(sw_doc["host"], "{{base_url}}");
+    assert!(sw_doc["paths"]["/api/login"].is_object(), "{sw}");
+    let sw_imported = orbit_config::exchange::import_endpoints("openapi", &sw).unwrap();
+    assert_eq!(sw_imported.endpoints[0].url, "{{base_url}}/api/login");
+}

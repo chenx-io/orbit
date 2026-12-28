@@ -553,6 +553,26 @@ async fn export_collection_handler(
     }
 }
 
+/// Same range/snapshot resolution as export, but returns preview diagnostics instead of content.
+async fn preview_export_collection_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ExportCollectionRequest>,
+) -> Json<Value> {
+    let snapshot = match payload.snapshot {
+        Some(s) => s,
+        None => state.data.snapshot(),
+    };
+    let range = orbit_data::export::ExportRange {
+        workspace_id: payload.workspace_id,
+        collection_id: payload.collection_id,
+        item_id: payload.item_id,
+    };
+    match orbit_data::export::preview_document(&snapshot, &payload.format, &payload.title, &range) {
+        Ok(preview) => Json(json!(preview)),
+        Err(e) => Json(json!({ "error": format!("preview failed: {}", e) })),
+    }
+}
+
 // ─── Data channel (Web uniformly goes through the Rust data layer, consistent with Tauri command behavior) ──
 
 /// Fetch the current snapshot JSON; on first launch (nothing stored) returns json: null, and the frontend seeds and pushes the first snapshot.
@@ -917,6 +937,10 @@ pub fn api_routes() -> Router<AppState> {
         .route("/api/grpc/schema-def", post(grpc_schema_def_handler))
         .route("/api/export/{format}", post(export_handler))
         .route("/api/export/collection", post(export_collection_handler))
+        .route(
+            "/api/export/preview",
+            post(preview_export_collection_handler),
+        )
         .route("/api/data/load", get(data_load_handler))
         .route("/api/data/save", post(data_save_handler))
         .route("/api/validate/model", post(validate_handler))

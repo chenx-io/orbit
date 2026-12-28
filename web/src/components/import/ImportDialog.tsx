@@ -53,6 +53,8 @@ export function ImportDialog() {
   const addModel = useAppStore((s) => s.addModel);
   const updateModel = useAppStore((s) => s.updateModel);
   const updateGlobalVariables = useAppStore((s) => s.updateGlobalVariables);
+  const addEnvironment = useAppStore((s) => s.addEnvironment);
+  const updateEnvironment = useAppStore((s) => s.updateEnvironment);
 
   const [tab, setTab] = useState<ImportFormat>("curl");
   const [raw, setRaw] = useState("");
@@ -162,6 +164,29 @@ export function ImportDialog() {
     if (Object.keys(importedVars).length > 0) {
       const current = useAppStore.getState().globalVariables ?? {};
       updateGlobalVariables({ ...current, ...importedVars });
+    }
+
+    // Restore environments carried by the exported document (merge by name).
+    for (const importedEnv of parseResult.environments ?? []) {
+      if (!importedEnv?.name) continue;
+      const existing = useAppStore
+        .getState()
+        .environments.find((e) => e.name === importedEnv.name);
+      if (existing) {
+        updateEnvironment(existing.id, {
+          variables: {
+            ...existing.variables,
+            ...(importedEnv.variables ?? {}),
+          },
+          secrets: { ...existing.secrets, ...(importedEnv.secrets ?? {}) },
+        });
+      } else {
+        const envId = addEnvironment(importedEnv.name);
+        updateEnvironment(envId, {
+          variables: importedEnv.variables ?? {},
+          secrets: importedEnv.secrets ?? {},
+        });
+      }
     }
 
     // Scenario mode: create a new scenario

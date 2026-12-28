@@ -46,6 +46,12 @@ export interface ImportedSchema {
   schema_json: any;
 }
 
+export interface ImportedEnvironment {
+  name: string;
+  variables?: Record<string, string>;
+  secrets?: Record<string, string>;
+}
+
 export interface ImportParseResult {
   endpoints: ImportedEndpoint[];
   schemas: ImportedSchema[];
@@ -53,6 +59,8 @@ export interface ImportParseResult {
   variables?: Record<string, string>;
   /** Workspace global variables included by Orbit's export extension */
   global_variables?: Record<string, string>;
+  /** Workspace environments included by Orbit's export extension */
+  environments?: ImportedEnvironment[];
 }
 
 export async function parseImport(
@@ -111,6 +119,65 @@ export async function exportCollection(
     workspaceId: workspaceId ?? null,
   });
   return res.content;
+}
+
+// ─── Export preview / diagnostics ─────────────────────────────
+
+export interface ExportPreviewIssue {
+  severity: "error" | "warning" | string;
+  /** Machine-readable code, localized by the UI */
+  code: string;
+  /** Extra context (path, method, protocol, ...) */
+  detail?: string;
+}
+
+export interface ExportPreviewEndpoint {
+  name: string;
+  method: string;
+  url: string;
+  protocol: string;
+  group: string;
+  /** Whether the endpoint is included in the exported document */
+  included: boolean;
+  issues: ExportPreviewIssue[];
+}
+
+export interface ExportPreviewResult {
+  format: string;
+  title: string;
+  endpoints: ExportPreviewEndpoint[];
+  total: number;
+  exportable: number;
+  errorCount: number;
+  warningCount: number;
+}
+
+/** Check an export range before exporting: flags endpoints that would be dropped or malformed. */
+export async function previewExport(
+  format: string,
+  title: string,
+  collectionId: string,
+  itemId?: string,
+  workspaceId?: string,
+): Promise<ExportPreviewResult> {
+  if (isTauri()) {
+    return tauriInvoke<ExportPreviewResult>("preview_export_collection", {
+      request: {
+        format,
+        title,
+        collectionId,
+        itemId,
+        workspaceId: workspaceId ?? null,
+      },
+    });
+  }
+  return apiPost<ExportPreviewResult>("/api/export/preview", {
+    format,
+    title,
+    collectionId,
+    itemId,
+    workspaceId: workspaceId ?? null,
+  });
 }
 
 export async function readTextFile(path: string): Promise<string> {

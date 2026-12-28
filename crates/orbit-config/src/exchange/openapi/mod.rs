@@ -6,7 +6,7 @@ mod shared;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-use super::ir::{ApiSpec, EndpointSpec, ModelSpec};
+use super::ir::{ApiSpec, EndpointSpec, ExportIssue, ModelSpec};
 use super::{ExportError, ExportFormat, ImportError, ImportFormat};
 use crate::model::request::{HttpRequestConfig, RequestSpec};
 use shared::*;
@@ -43,6 +43,11 @@ impl ImportFormat for OpenApiImporter {
         }
         Ok(spec)
     }
+}
+
+/// Export diagnostics shared by OpenAPI 3 and Swagger 2 (same path/method rendering rules).
+pub(crate) fn diagnose(spec: &ApiSpec) -> Vec<Vec<ExportIssue>> {
+    export::diagnose(spec)
 }
 
 /// OpenAPI exporter ("openapi" = 3.x; "swagger" = 2.0; both instances share the implementation)

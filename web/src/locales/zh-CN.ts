@@ -681,6 +681,31 @@ const zh: Record<string, string> = {
   "export.empty": "没有可导出的接口",
   "export.success": "已导出到 {0}",
   "export.failed": "导出失败：{0}",
+  "export.preview.button": "预览",
+  "export.preview.title": "导出预览",
+  "export.preview.desc": "检查即将导出的接口，存在问题的接口已标出并给出原因。",
+  "export.preview.total": "共 {0} 个接口",
+  "export.preview.exportable": "将导出 {0} 个",
+  "export.preview.errors": "{0} 个错误",
+  "export.preview.warnings": "{0} 个警告",
+  "export.preview.allGood": "所有接口检查通过，可以导出。",
+  "export.preview.back": "返回修改",
+  "export.preview.excluded": "不会导出",
+  "export.preview.unknownRequest": "未知接口（引用缺失）",
+  "export.preview.failed": "预览失败：{0}",
+  "export.preview.issue.unsupportedProtocol":
+    "非 HTTP 接口（{0}），不会包含在导出的接口文档中",
+  "export.preview.issue.missingRequest":
+    "接口数据缺失：集合节点引用的请求不存在（{0}）",
+  "export.preview.issue.duplicateOperation":
+    "与其它接口的 {0} 冲突，导出时只会保留其中一个",
+  "export.preview.issue.pathWithQuery":
+    "URL 路径包含查询参数（{0}），OpenAPI path 不应包含 ? 后的内容",
+  "export.preview.issue.invalidPath":
+    "导出路径不是以 / 开头（{0}），可能不被 OpenAPI 工具识别",
+  "export.preview.issue.nonStandardMethod":
+    "非标准 HTTP 方法（{0}），重新导入或部分工具可能忽略该接口",
+  "export.preview.issue.emptyUrl": "请求 URL 为空",
   "import.dropzone.postman": "拖拽 Postman JSON 文件到此处，或点击选择",
   "import.dropzone.openapi": "拖拽 OpenAPI/Swagger 文件到此处，或点击选择",
   "import.dropzone.har": "拖拽 .har 流量日志文件到此处，或点击选择",

@@ -690,6 +690,32 @@ const en: Record<string, string> = {
   "export.empty": "No APIs to export",
   "export.success": "Exported to {0}",
   "export.failed": "Export failed: {0}",
+  "export.preview.button": "Preview",
+  "export.preview.title": "Export preview",
+  "export.preview.desc":
+    "Review the APIs to be exported; problematic APIs are flagged with the reason.",
+  "export.preview.total": "{0} APIs",
+  "export.preview.exportable": "{0} to export",
+  "export.preview.errors": "{0} errors",
+  "export.preview.warnings": "{0} warnings",
+  "export.preview.allGood": "All APIs passed the export check.",
+  "export.preview.back": "Back",
+  "export.preview.excluded": "Excluded",
+  "export.preview.unknownRequest": "Unknown API (missing reference)",
+  "export.preview.failed": "Preview failed: {0}",
+  "export.preview.issue.unsupportedProtocol":
+    "Non-HTTP API ({0}) will not be included in the exported API document",
+  "export.preview.issue.missingRequest":
+    "Missing API data: the request referenced by this collection node does not exist ({0})",
+  "export.preview.issue.duplicateOperation":
+    "Conflicts with another API on {0}; only one is kept in the export",
+  "export.preview.issue.pathWithQuery":
+    "The URL path contains a query string ({0}); OpenAPI paths must not include ? query parts",
+  "export.preview.issue.invalidPath":
+    "Exported path does not start with / ({0}) and may not be recognized by OpenAPI tools",
+  "export.preview.issue.nonStandardMethod":
+    "Non-standard HTTP method ({0}); re-import or some tools may ignore this API",
+  "export.preview.issue.emptyUrl": "Request URL is empty",
   "import.dropzone.postman": "Drop Postman JSON file here, or click to select",
   "import.dropzone.openapi":
     "Drop OpenAPI/Swagger file here, or click to select",

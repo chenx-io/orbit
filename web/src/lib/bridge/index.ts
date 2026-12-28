@@ -44,6 +44,7 @@ export {
   readTextFile,
   exportRequest,
   exportCollection,
+  previewExport,
   validateResponseAgainstModel,
 } from "./importExport";
 export type {
@@ -52,6 +53,9 @@ export type {
   ImportedSchema,
   ImportParseResult,
   ExportFormat,
+  ExportPreviewIssue,
+  ExportPreviewEndpoint,
+  ExportPreviewResult,
   ValidationResult,
 } from "./importExport";
 export {

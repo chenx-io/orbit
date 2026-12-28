@@ -8,8 +8,8 @@ use orbit_data::model::{
     MockExpectation, MockInterface, MockIpCondition, ResponseDef,
 };
 use orbit_data::{
-    Collection, CollectionItem, DataModel, ExportRange, PersistedData, SchemaField, Snapshot,
-    SyncInfo,
+    Collection, CollectionItem, DataModel, Environment, ExportRange, PersistedData, SchemaField,
+    Snapshot, SyncInfo,
 };
 
 fn full_request() -> HttpRequest {
@@ -172,6 +172,25 @@ fn full_snapshot() -> (Snapshot, HttpRequest, HashMap<String, String>) {
 
     let data = PersistedData {
         global_variables_by_workspace: HashMap::from([("ws-default".to_string(), globals.clone())]),
+        environments: vec![
+            Environment {
+                id: "env-dev".into(),
+                name: "Dev".into(),
+                workspace_id: "ws-default".into(),
+                variables: HashMap::from([
+                    ("base_url".into(), "https://dev.example.com".into()),
+                    ("token".into(), "dev-token".into()),
+                ]),
+                secrets: HashMap::from([("api_secret".into(), "s3cr3t".into())]),
+            },
+            Environment {
+                id: "env-prod".into(),
+                name: "Prod".into(),
+                workspace_id: "ws-default".into(),
+                variables: HashMap::from([("base_url".into(), "https://api.example.com".into())]),
+                secrets: HashMap::new(),
+            },
+        ],
         collections: vec![Collection {
             id: "c1".into(),
             name: "Orders".into(),
@@ -263,6 +282,19 @@ fn full_snapshot() -> (Snapshot, HttpRequest, HashMap<String, String>) {
     (snapshot, request, globals)
 }
 
+fn expected_environments(snapshot: &Snapshot) -> Vec<orbit_config::exchange::EnvironmentSpec> {
+    snapshot
+        .data
+        .environments
+        .iter()
+        .map(|e| orbit_config::exchange::EnvironmentSpec {
+            name: e.name.clone(),
+            variables: e.variables.clone(),
+            secrets: e.secrets.clone(),
+        })
+        .collect()
+}
+
 #[test]
 fn export_import_restores_complete_endpoint_and_global_variables() {
     let (snapshot, expected_request, expected_globals) = full_snapshot();
@@ -273,6 +305,7 @@ fn export_import_restores_complete_endpoint_and_global_variables() {
     };
     let expected_json = serde_json::to_value(&expected_request).unwrap();
     let expected_mocks = serde_json::to_value(&snapshot.data.mock_rules[0]).unwrap();
+    let expected_envs = expected_environments(&snapshot);
 
     for (export_format, import_format) in [
         ("openapi", "openapi"),
@@ -334,6 +367,10 @@ fn export_import_restores_complete_endpoint_and_global_variables() {
             imported.global_variables, expected_globals,
             "{format} global variables not restored"
         );
+        assert_eq!(
+            imported.environments, expected_envs,
+            "{format} environments not restored"
+        );
         assert!(
             imported.variables.is_empty(),
             "{format} global variables must not leak into collection variables"
@@ -393,6 +430,7 @@ fn export_import_restores_complete_endpoint_and_global_variables() {
 #[test]
 fn workspace_export_includes_workspace_global_variables() {
     let (snapshot, _request, expected_globals) = full_snapshot();
+    let expected_envs = expected_environments(&snapshot);
     let range = ExportRange {
         workspace_id: Some("ws-default".into()),
         collection_id: String::new(),
@@ -411,6 +449,10 @@ fn workspace_export_includes_workspace_global_variables() {
             imported.global_variables, expected_globals,
             "{format} workspace-level export global variables not restored"
         );
+        assert_eq!(
+            imported.environments, expected_envs,
+            "{format} workspace-level export environments not restored"
+        );
         assert_eq!(imported.endpoints.len(), 1, "{format}");
     }
 }
@@ -418,6 +460,7 @@ fn workspace_export_includes_workspace_global_variables() {
 #[test]
 fn single_request_export_restores_complete_definition_and_global_variables() {
     let (snapshot, expected_request, expected_globals) = full_snapshot();
+    let expected_envs = expected_environments(&snapshot);
     // Single request export: collection + tree item id ("i1" points at the request node).
     let range = ExportRange {
         workspace_id: None,
@@ -440,6 +483,10 @@ fn single_request_export_restores_complete_definition_and_global_variables() {
         assert_eq!(
             imported.global_variables, expected_globals,
             "{format} single request export missing global variables"
+        );
+        assert_eq!(
+            imported.environments, expected_envs,
+            "{format} single request export missing environments"
         );
         assert_eq!(imported.endpoints.len(), 1, "{format} endpoint count");
         let ep = &imported.endpoints[0];
@@ -523,6 +570,10 @@ fn exchange_roundtrip_keeps_collection_and_global_variables_separate() {
         assert_eq!(
             imported.global_variables, spec.global_variables,
             "{format} global variables not restored"
+        );
+        assert_eq!(
+            imported.environments, spec.environments,
+            "{format} environments not restored"
         );
     }
 }

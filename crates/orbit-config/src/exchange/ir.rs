@@ -33,6 +33,48 @@ pub const ORBIT_MOCKS_DOC_EXTENSION: &str = "x-orbit-mocks";
 /// Version of the Orbit roundtrip extension payload.
 pub const ORBIT_EXPORT_VERSION: u32 = 1;
 
+/// A diagnostic issue found while checking an endpoint for export.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportIssue {
+    /// `"error"` or `"warning"`.
+    pub severity: String,
+    /// Machine-readable issue code; the frontend localizes it.
+    pub code: String,
+    /// Extra context for the message (path, method, protocol, ...).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+impl ExportIssue {
+    pub fn error(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            severity: "error".into(),
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+
+    pub fn warning(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            severity: "warning".into(),
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Environment definition carried across export/import (variables + secrets, matched by name).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub variables: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub secrets: HashMap<String, String>,
+}
+
 /// Unified import/export intermediate representation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSpec {
@@ -44,6 +86,9 @@ pub struct ApiSpec {
     /// Workspace-level global variables (Orbit export roundtrip).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub global_variables: HashMap<String, String>,
+    /// Workspace-level environments (Orbit export roundtrip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<EnvironmentSpec>,
     #[serde(default)]
     pub endpoints: Vec<EndpointSpec>,
     /// Data models (openapi schema / proto message, etc.)
@@ -70,6 +115,7 @@ impl ApiSpec {
             description: None,
             variables: HashMap::new(),
             global_variables: HashMap::new(),
+            environments: Vec::new(),
             endpoints: Vec::new(),
             models: Vec::new(),
             auth: None,
@@ -316,6 +362,7 @@ impl From<ApiSpec> for ImportParseResult {
         let global_auth = spec.auth.clone();
         let variables = spec.variables.clone();
         let global_variables = spec.global_variables.clone();
+        let environments = spec.environments.clone();
         let endpoints = spec
             .endpoints
             .into_iter()
@@ -334,6 +381,7 @@ impl From<ApiSpec> for ImportParseResult {
             schemas,
             variables,
             global_variables,
+            environments,
         }
     }
 }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Download, Loader2, CheckCircle2, Boxes } from "lucide-react";
+import { Download, Loader2, CheckCircle2, Boxes, Eye } from "lucide-react";
 import { BrandIcon } from "@/components/common/BrandIcon";
 import {
   siOpenapiinitiative,
@@ -28,9 +28,15 @@ import {
   type ExportSpec,
   type ExportFileFormat,
 } from "@/lib/exporters";
-import { exportCollection, writeExportFile } from "@/lib/bridge";
+import {
+  exportCollection,
+  previewExport,
+  writeExportFile,
+  type ExportPreviewResult,
+} from "@/lib/bridge";
 import { isTauri } from "@/lib/bridge";
 import type { DataModel } from "@/data/types";
+import { ExportPreviewView } from "./ExportPreviewView";
 
 interface ExportDialogProps {
   open: boolean;
@@ -67,8 +73,30 @@ export function ExportDialog({
   const [spec, setSpec] = useState<ExportSpec>("openapi");
   const [format, setFormat] = useState<ExportFileFormat>("json");
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<ExportPreviewResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const items = useMemo(() => requests, [requests]);
+
+  const doPreview = async () => {
+    if (items.length === 0) return;
+    setPreviewLoading(true);
+    try {
+      const result = await previewExport(spec, title, collectionId, itemId);
+      setPreview(result);
+    } catch (e) {
+      toast.error(
+        t("export.preview.failed", e instanceof Error ? e.message : String(e)),
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleOpenChange = (o: boolean) => {
+    if (!o) setPreview(null);
+    onOpenChange(o);
+  };
 
   const doExport = async () => {
     if (items.length === 0) return;
@@ -104,7 +132,7 @@ export function ExportDialog({
         writeExportFile(fileName, content);
         toast.success(t("export.success", fileName));
       }
-      onOpenChange(false);
+      handleOpenChange(false);
     } catch (e) {
       toast.error(
         t("export.failed", e instanceof Error ? e.message : String(e)),
@@ -115,148 +143,182 @@ export function ExportDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-w-2xl max-h-[88vh] flex flex-col">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Download className="h-4 w-4 text-primary" />
-            {t("export.title")}
+            {preview ? (
+              <Eye className="h-4 w-4 text-primary" />
+            ) : (
+              <Download className="h-4 w-4 text-primary" />
+            )}
+            {preview ? t("export.preview.title") : t("export.title")}
           </DialogTitle>
-          <DialogDescription>{t("export.desc")}</DialogDescription>
+          <DialogDescription>
+            {preview ? t("export.preview.desc") : t("export.desc")}
+          </DialogDescription>
         </DialogHeader>
 
-        {/* Selected endpoint list */}
-        <div className="flex min-h-0 flex-col gap-2">
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-            {t("export.selected")}
-            <Badge variant="outline" className="text-xs">
-              {items.length}
-            </Badge>
-            {models.length > 0 && (
-              <>
-                <Boxes className="ml-1 h-3.5 w-3.5 text-primary" />
-                {t("export.models")}
+        {preview ? (
+          <ExportPreviewView
+            preview={preview}
+            onBack={() => setPreview(null)}
+            onExport={doExport}
+            exporting={busy}
+          />
+        ) : (
+          <>
+            {/* Selected endpoint list */}
+            <div className="flex min-h-0 flex-col gap-2">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                {t("export.selected")}
                 <Badge variant="outline" className="text-xs">
-                  {models.length}
+                  {items.length}
                 </Badge>
-              </>
-            )}
-          </div>
-          <ScrollArea className="h-[34vh] rounded-lg border border-border">
-            <div className="space-y-0.5 p-2">
-              {items.length === 0 ? (
-                <div className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {t("export.empty")}
-                </div>
-              ) : (
-                items.map(({ request, breadcrumb }, i) => (
-                  <div
-                    key={i}
-                    className="flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-accent/10"
-                  >
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "font-mono text-xs shrink-0",
-                        methodBg(request.method),
-                      )}
-                    >
-                      {request.method}
+                {models.length > 0 && (
+                  <>
+                    <Boxes className="ml-1 h-3.5 w-3.5 text-primary" />
+                    {t("export.models")}
+                    <Badge variant="outline" className="text-xs">
+                      {models.length}
                     </Badge>
-                    <span className="min-w-0 flex-1 truncate font-medium">
-                      {request.name}
-                    </span>
-                    {breadcrumb.length > 1 && (
-                      <span className="shrink-0 truncate font-mono text-xs text-muted-foreground max-w-[40%]">
-                        {breadcrumb.slice(1).join(" / ")}
-                      </span>
-                    )}
-                  </div>
-                ))
-              )}
+                  </>
+                )}
+              </div>
+              <ScrollArea className="h-[34vh] rounded-lg border border-border">
+                <div className="space-y-0.5 p-2">
+                  {items.length === 0 ? (
+                    <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+                      {t("export.empty")}
+                    </div>
+                  ) : (
+                    items.map(({ request, breadcrumb }, i) => (
+                      <div
+                        key={i}
+                        className="flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-accent/10"
+                      >
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "font-mono text-xs shrink-0",
+                            methodBg(request.method),
+                          )}
+                        >
+                          {request.method}
+                        </Badge>
+                        <span className="min-w-0 flex-1 truncate font-medium">
+                          {request.name}
+                        </span>
+                        {breadcrumb.length > 1 && (
+                          <span className="shrink-0 truncate font-mono text-xs text-muted-foreground max-w-[40%]">
+                            {breadcrumb.slice(1).join(" / ")}
+                          </span>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </ScrollArea>
             </div>
-          </ScrollArea>
-        </div>
 
-        {/* Options */}
-        <div className="grid grid-cols-2 gap-3">
-          <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">
-              {t("export.spec")}
-            </Label>
-            <div className="flex flex-col gap-1">
-              {SPECS.map((s) => {
-                const active = spec === s.value;
-                return (
-                  <button
-                    key={s.value}
-                    type="button"
-                    onClick={() => setSpec(s.value)}
-                    className={cn(
-                      "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
-                      active
-                        ? "border-primary bg-primary/10 text-foreground"
-                        : "border-border text-muted-foreground hover:bg-accent/10",
-                    )}
-                  >
-                    <BrandIcon icon={s.icon} className="h-3.5 w-3.5 shrink-0" />
-                    {t(s.labelKey)}
-                  </button>
-                );
-              })}
+            {/* Options */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">
+                  {t("export.spec")}
+                </Label>
+                <div className="flex flex-col gap-1">
+                  {SPECS.map((s) => {
+                    const active = spec === s.value;
+                    return (
+                      <button
+                        key={s.value}
+                        type="button"
+                        onClick={() => setSpec(s.value)}
+                        className={cn(
+                          "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-foreground"
+                            : "border-border text-muted-foreground hover:bg-accent/10",
+                        )}
+                      >
+                        <BrandIcon
+                          icon={s.icon}
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        {t(s.labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">
+                  {t("export.fileFormat")}
+                </Label>
+                <div className="flex gap-1.5">
+                  {(["json", "yaml"] as ExportFileFormat[]).map((f) => {
+                    const active = format === f;
+                    return (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => setFormat(f)}
+                        className={cn(
+                          "flex-1 rounded-md border px-2.5 py-1.5 text-xs font-medium uppercase transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-foreground"
+                            : "border-border text-muted-foreground hover:bg-accent/10",
+                        )}
+                      >
+                        {f}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          </div>
-          <div className="space-y-1.5">
-            <Label className="text-xs text-muted-foreground">
-              {t("export.fileFormat")}
-            </Label>
-            <div className="flex gap-1.5">
-              {(["json", "yaml"] as ExportFileFormat[]).map((f) => {
-                const active = format === f;
-                return (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFormat(f)}
-                    className={cn(
-                      "flex-1 rounded-md border px-2.5 py-1.5 text-xs font-medium uppercase transition-colors",
-                      active
-                        ? "border-primary bg-primary/10 text-foreground"
-                        : "border-border text-muted-foreground hover:bg-accent/10",
-                    )}
-                  >
-                    {f}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
 
-        <DialogFooter className="gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => onOpenChange(false)}
-            disabled={busy}
-          >
-            {t("common.cancel")}
-          </Button>
-          <Button
-            size="sm"
-            onClick={doExport}
-            disabled={busy || items.length === 0}
-            className="gap-1.5"
-          >
-            {busy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            {t("export.button")}
-          </Button>
-        </DialogFooter>
+            <DialogFooter className="gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={doPreview}
+                disabled={busy || previewLoading || items.length === 0}
+                className="mr-auto gap-1.5"
+              >
+                {previewLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Eye className="h-3.5 w-3.5" />
+                )}
+                {t("export.preview.button")}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleOpenChange(false)}
+                disabled={busy}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button
+                size="sm"
+                onClick={doExport}
+                disabled={busy || items.length === 0}
+                className="gap-1.5"
+              >
+                {busy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {t("export.button")}
+              </Button>
+            </DialogFooter>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );

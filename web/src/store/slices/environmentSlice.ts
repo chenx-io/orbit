@@ -11,7 +11,7 @@ export interface EnvironmentSlice {
   globalVariables: Record<string, string>;
   globalSecrets: Record<string, string>;
 
-  addEnvironment: (name: string) => void;
+  addEnvironment: (name: string) => string;
   renameEnvironment: (id: string, name: string) => void;
   updateEnvironment: (id: string, updates: Partial<Environment>) => void;
   removeEnvironment: (id: string) => void;
@@ -34,13 +34,15 @@ export const createEnvironmentSlice: StateCreator<
   globalSecrets: {},
 
   addEnvironment: (name) => {
+    const id = uid("env");
     set((s) => ({
       environments: [
         ...s.environments,
-        { id: uid("env"), name, variables: {}, secrets: {} },
+        { id, name, variables: {}, secrets: {} },
       ],
     }));
     void saveNow();
+    return id;
   },
   renameEnvironment: (id, name) => {
     set((s) => ({

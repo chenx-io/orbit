@@ -62,3 +62,20 @@ pub fn export_collection(
     orbit_data::export::export_document(&snapshot, &request.format, &request.title, &range)
         .map_err(|e| e.to_string())
 }
+
+/// Collection-level export preview: returns per-endpoint diagnostics (dropped / colliding /
+/// malformed entries) without generating a downloadable file.
+#[tauri::command]
+pub fn preview_export_collection(
+    state: State<'_, AppState>,
+    request: ExportRangeRequest,
+) -> Result<orbit_data::export::ExportPreview, String> {
+    let range = orbit_data::export::ExportRange {
+        workspace_id: request.workspace_id,
+        collection_id: request.collection_id,
+        item_id: request.item_id,
+    };
+    let snapshot = state.data.snapshot();
+    orbit_data::export::preview_document(&snapshot, &request.format, &request.title, &range)
+        .map_err(|e| e.to_string())
+}

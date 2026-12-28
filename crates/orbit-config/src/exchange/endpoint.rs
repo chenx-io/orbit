@@ -6,6 +6,8 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+use super::ir::EnvironmentSpec;
+
 #[derive(Debug, serde::Serialize)]
 pub struct ImportedEndpoint {
     pub name: String,
@@ -75,4 +77,7 @@ pub struct ImportParseResult {
     /// Workspace-level global variables included in the exported document
     #[serde(default)]
     pub global_variables: HashMap<String, String>,
+    /// Workspace-level environments included in the exported document
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<EnvironmentSpec>,
 }

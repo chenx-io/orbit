@@ -22,7 +22,7 @@ pub mod sync;
 pub use error::DataError;
 pub use export::{
     build_api_spec, collect_export_requests, collect_referenced_models, export_document,
-    ExportRange, ExportRequest,
+    preview_document, ExportPreview, ExportPreviewEndpoint, ExportRange, ExportRequest,
 };
 pub use model::*;
 pub use service::DataService;
