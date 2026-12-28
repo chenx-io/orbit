@@ -2,7 +2,49 @@
 
 use serde_json::{Map, Value};
 
-use super::super::ir::{AuthSpec, ResponseSpec};
+use super::super::ir::{
+    ApiSpec, AuthSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION,
+    ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
+    ORBIT_REQUEST_EXTENSION,
+};
+use std::collections::HashMap;
+
+/// Restore Orbit's document-level roundtrip metadata (variables / global variables).
+pub(crate) fn read_orbit_meta(spec: &mut ApiSpec, doc: &Value) {
+    let Some(meta) = doc.get(ORBIT_EXPORT_EXTENSION).and_then(|v| v.as_object()) else {
+        return;
+    };
+    spec.variables = meta
+        .get("variables")
+        .and_then(|vars| serde_json::from_value::<HashMap<String, String>>(vars.clone()).ok())
+        .unwrap_or_default();
+    spec.global_variables = meta
+        .get("globalVariables")
+        .and_then(|globals| serde_json::from_value::<HashMap<String, String>>(globals.clone()).ok())
+        .unwrap_or_default();
+    if let Some(models) = meta.get("models") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<ModelSpec>>(models.clone()) {
+            spec.models = parsed;
+        }
+    }
+    if let Some(auth) = meta.get("auth").filter(|v| !v.is_null()) {
+        if let Ok(parsed) = serde_json::from_value::<AuthSpec>(auth.clone()) {
+            spec.auth = Some(parsed);
+        }
+    }
+}
+
+/// Preserve Orbit's complete request definition / mock rules carried on an operation.
+pub(crate) fn attach_request_extension(ep: &mut EndpointSpec, op: &Value) {
+    if let Some(def) = op.get(ORBIT_REQUEST_DOC_EXTENSION) {
+        ep.extensions
+            .insert(ORBIT_REQUEST_EXTENSION.to_string(), def.clone());
+    }
+    if let Some(mocks) = op.get(ORBIT_MOCKS_DOC_EXTENSION).filter(|v| v.is_array()) {
+        ep.extensions
+            .insert(ORBIT_MOCKS_EXTENSION.to_string(), mocks.clone());
+    }
+}
 
 /// Whether it is an HTTP method (case-insensitive, including trace)
 pub(crate) fn is_http_method(m: &str) -> bool {

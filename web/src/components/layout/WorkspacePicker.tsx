@@ -76,6 +76,7 @@ export function WorkspacePicker() {
   const importRequests = useAppStore((s) => s.importRequests);
   const addModel = useAppStore((s) => s.addModel);
   const updateModel = useAppStore((s) => s.updateModel);
+  const updateGlobalVariables = useAppStore((s) => s.updateGlobalVariables);
 
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
@@ -223,6 +224,14 @@ export function WorkspacePicker() {
         t("workspace.untitled");
       const wsId = addWorkspace(wsName);
       setActiveWorkspace(wsId);
+      // Restore variables carried by the exported document into the new workspace.
+      const importedVars = {
+        ...(result.variables ?? {}),
+        ...(result.global_variables ?? {}),
+      };
+      if (Object.keys(importedVars).length > 0) {
+        updateGlobalVariables(importedVars);
+      }
 
       const colName =
         fmt === "postman"
@@ -301,6 +310,8 @@ export function WorkspacePicker() {
           responses: ep.responses || [],
           prereqScript: ep.pre_script || "",
           postreqScript: ep.post_script || "",
+          definition: ep.definition,
+          mocks: ep.mocks,
         })),
         colId,
         null,

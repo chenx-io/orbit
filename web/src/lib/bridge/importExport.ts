@@ -1,6 +1,7 @@
 // Import (cURL / Postman / OpenAPI) and export (request code / collection docs / model validation).
 // Import/export logic lives in orbit-config::exchange (Rust); this file only bridges channels.
 import { apiPost, isTauri, tauriInvoke } from "./client";
+import type { HttpRequest, MockInterface } from "@/data/types";
 
 // ─── Rich import types ─────────────────────────────
 export interface ImportedEndpoint {
@@ -26,6 +27,10 @@ export interface ImportedEndpoint {
   pre_script?: string;
   /** Post-response script (Postman event test / OpenAPI x- extension) */
   post_script?: string;
+  /** Complete lossless source definition (Orbit-exported OpenAPI/Postman documents) */
+  definition?: Partial<HttpRequest> | null;
+  /** Mock interface definitions carried by Orbit-exported documents */
+  mocks?: Partial<MockInterface>[];
 }
 
 export interface ImportedResponse {
@@ -44,6 +49,10 @@ export interface ImportedSchema {
 export interface ImportParseResult {
   endpoints: ImportedEndpoint[];
   schemas: ImportedSchema[];
+  /** Collection-level variables found in the document */
+  variables?: Record<string, string>;
+  /** Workspace global variables included by Orbit's export extension */
+  global_variables?: Record<string, string>;
 }
 
 export async function parseImport(

@@ -2,7 +2,11 @@
 
 use serde_json::{json, Map, Value};
 
-use super::super::ir::{ApiSpec, AuthSpec, EndpointSpec};
+use super::super::ir::{
+    ApiSpec, AuthSpec, EndpointSpec, ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION,
+    ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
+    ORBIT_REQUEST_EXTENSION,
+};
 use super::ExportError;
 use crate::model::request::RequestSpec;
 
@@ -58,6 +62,31 @@ fn op_ext_scripts(op: &mut Map<String, Value>, ep: &EndpointSpec) {
     if let Some(post) = &ep.post_script {
         op.insert("x-orbit-postrequest".into(), json!(post));
     }
+    if let Some(def) = ep.extensions.get(ORBIT_REQUEST_EXTENSION) {
+        op.insert(ORBIT_REQUEST_DOC_EXTENSION.into(), def.clone());
+    }
+    if let Some(mocks) = ep.extensions.get(ORBIT_MOCKS_EXTENSION) {
+        op.insert(ORBIT_MOCKS_DOC_EXTENSION.into(), mocks.clone());
+    }
+}
+
+/// Orbit document-level roundtrip metadata (variables + global variables).
+fn orbit_meta(spec: &ApiSpec) -> Value {
+    let mut meta = Map::new();
+    meta.insert("version".into(), json!(ORBIT_EXPORT_VERSION));
+    if !spec.variables.is_empty() {
+        meta.insert("variables".into(), json!(spec.variables));
+    }
+    if !spec.global_variables.is_empty() {
+        meta.insert("globalVariables".into(), json!(spec.global_variables));
+    }
+    if !spec.models.is_empty() {
+        meta.insert("models".into(), json!(spec.models));
+    }
+    if let Some(auth) = &spec.auth {
+        meta.insert("auth".into(), json!(auth));
+    }
+    Value::Object(meta)
 }
 
 /// Whether model_ref points to a model within this export's collection
@@ -256,6 +285,7 @@ pub(crate) fn to_openapi3(spec: &ApiSpec) -> Result<String, ExportError> {
     if let Some(s) = security {
         doc.insert("security".into(), s);
     }
+    doc.insert(ORBIT_EXPORT_EXTENSION.into(), orbit_meta(spec));
 
     serde_json::to_string_pretty(&Value::Object(doc))
         .map_err(|e| ExportError::Serialize(e.to_string()))
@@ -388,6 +418,7 @@ pub(crate) fn to_swagger2(spec: &ApiSpec) -> Result<String, ExportError> {
     if !security_defs.is_empty() {
         doc.insert("securityDefinitions".into(), Value::Object(security_defs));
     }
+    doc.insert(ORBIT_EXPORT_EXTENSION.into(), orbit_meta(spec));
 
     serde_json::to_string_pretty(&Value::Object(doc))
         .map_err(|e| ExportError::Serialize(e.to_string()))

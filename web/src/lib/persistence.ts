@@ -61,6 +61,13 @@ const DEBOUNCE_MS = 300;
 /** Timeout and cache TTL for fetching mock rules while saving (avoids repeated IPC on frequent saves and prevents hangs) */
 const MOCK_FETCH_TIMEOUT_MS = 1500;
 const MOCK_FETCH_TTL_MS = 10_000;
+/** Set when mock rules were just modified (save/import), so the next save bypasses the TTL cache */
+let mockRulesCacheDirty = true;
+
+/** Mark the mock-rule cache stale (call after writing mock rules via the mock API and before saveNow) */
+export function invalidateMockRulesCache(): void {
+  mockRulesCacheDirty = true;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -684,7 +691,10 @@ async function doInitPersistence(
         const data = buildPersisted(state);
         // Fetch the latest mock rules into the snapshot: reuse the cache within the TTL plus a timeout fallback (so a hanging IPC cannot block saving/window close).
         // The snapshot must carry rules for every workspace (so switching workspaces loses nothing), hence a full fetch without workspaceId
-        if (Date.now() - lastMockFetchAt > MOCK_FETCH_TTL_MS) {
+        if (
+          mockRulesCacheDirty ||
+          Date.now() - lastMockFetchAt > MOCK_FETCH_TTL_MS
+        ) {
           try {
             data.mockRules = await Promise.race([
               getMockRules(),
@@ -694,6 +704,7 @@ async function doInitPersistence(
             ]);
             lastMockRules = data.mockRules;
             lastMockFetchAt = Date.now();
+            mockRulesCacheDirty = false;
           } catch (e) {
             console.warn(
               "[persist] mock-rule fetch failed/timed out (reusing the cache)",

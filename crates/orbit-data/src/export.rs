@@ -10,12 +10,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use orbit_config::exchange::{ApiSpec, EndpointSpec, ModelSpec, ResponseSpec};
+use orbit_config::exchange::{
+    ApiSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_EXTENSION,
+};
 use orbit_config::{HttpRequestConfig, RequestSpec};
 use serde_json::{json, Map, Value};
 
 use crate::error::DataError;
-use crate::model::{ApiRequest, CollectionItem, DataModel, PersistedData, SchemaField, Snapshot};
+use crate::model::{
+    ApiRequest, CollectionItem, DataModel, MockInterface, PersistedData, SchemaField, Snapshot,
+};
 
 /// Export range:
 /// - `workspace_id` set and `collection_id` empty → export all collections of that workspace
@@ -248,6 +252,12 @@ fn endpoint_to_spec(e: &ExportRequest, models: &[DataModel]) -> EndpointSpec {
                 .collect()
         })
         .unwrap_or_default();
+    // Preserve the complete source request definition for lossless re-import
+    // (body modes, disabled rows, full action lists, auth, cookies, assertions, ...).
+    if let Ok(definition) = serde_json::to_value(h) {
+        ep.extensions
+            .insert(ORBIT_REQUEST_EXTENSION.to_string(), definition);
+    }
     ep
 }
 
@@ -381,6 +391,28 @@ pub fn export_document(
     let requests = collect_export_requests(data, range);
     let models = collect_referenced_models(&requests, &data.models);
     let mut spec = build_api_spec(title, &requests, &models);
+    // Include the owning workspace's global variables in the exported document.
+    let workspace_id = range.workspace_id.clone().or_else(|| {
+        data.collections
+            .iter()
+            .find(|c| c.id == range.collection_id)
+            .map(|c| c.workspace_id.clone())
+    });
+    if let Some(ws_id) = workspace_id.as_deref() {
+        if let Some(vars) = data.global_variables_by_workspace.get(ws_id) {
+            spec.global_variables = vars.clone();
+        } else if ws_id == crate::model::DEFAULT_WORKSPACE_ID
+            && !data.legacy_global_variables.is_empty()
+        {
+            spec.global_variables = data.legacy_global_variables.clone();
+        }
+    }
+    attach_mocks(
+        &mut spec,
+        &requests,
+        &data.mock_rules,
+        workspace_id.as_deref(),
+    );
     // Workspace-level export: attach the workspace description (stays None when missing; exporters omit it automatically)
     if let Some(ws_id) = &range.workspace_id {
         spec.description = data
@@ -390,4 +422,57 @@ pub fn export_document(
             .and_then(|w| w.description.clone());
     }
     orbit_config::exchange::export(format, &spec).map_err(|e| DataError::Validation(e.to_string()))
+}
+
+/// Attach mock interface definitions to their owning endpoint (matched by `request_id`, with a
+/// legacy fallback to `method + path` within the same workspace). The mocks are carried through
+/// the exported document as an `x-orbit-mocks` extension so import can restore them.
+fn attach_mocks(
+    spec: &mut ApiSpec,
+    requests: &[ExportRequest],
+    mock_rules: &[MockInterface],
+    workspace_id: Option<&str>,
+) {
+    for (ep, req) in spec.endpoints.iter_mut().zip(requests.iter()) {
+        let ApiRequest::Http(h) = &req.request else {
+            continue;
+        };
+        let path = url_path(&h.url);
+        let mocks: Vec<MockInterface> = mock_rules
+            .iter()
+            .filter(|m| match m.request_id.as_deref() {
+                Some(rid) if !rid.is_empty() => rid == h.id,
+                _ => {
+                    workspace_id.is_none_or(|ws| m.workspace_id == ws)
+                        && m.method.eq_ignore_ascii_case(&h.method)
+                        && m.path == path
+                }
+            })
+            .cloned()
+            .collect();
+        if !mocks.is_empty() {
+            if let Ok(value) = serde_json::to_value(&mocks) {
+                ep.extensions
+                    .insert(ORBIT_MOCKS_EXTENSION.to_string(), value);
+            }
+        }
+    }
+}
+
+/// Extract the path portion of a request URL (strip origin and query string), matching the
+/// frontend `extractPath` helper used when creating mock interfaces.
+fn url_path(url: &str) -> String {
+    let no_query = url.split('?').next().unwrap_or("");
+    if no_query.starts_with("http://") || no_query.starts_with("https://") {
+        let after_scheme = no_query.find("://").map(|i| i + 3).unwrap_or(0);
+        match no_query[after_scheme..].find('/') {
+            Some(i) => no_query[after_scheme + i..].to_string(),
+            None => "/".to_string(),
+        }
+    } else {
+        match no_query.find('/') {
+            Some(i) => no_query[i..].to_string(),
+            None => "/".to_string(),
+        }
+    }
 }

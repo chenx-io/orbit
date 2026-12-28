@@ -9,9 +9,13 @@
 //! - the rest (certificate/proxy/digest·ntlm, etc.) pass through via extensions as a fallback
 
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use super::ir::{ApiSpec, AuthSpec, EndpointSpec, ResponseSpec};
+use super::ir::{
+    ApiSpec, AuthSpec, EndpointSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION, ORBIT_EXPORT_VERSION,
+    ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION, ORBIT_REQUEST_DOC_EXTENSION,
+    ORBIT_REQUEST_EXTENSION,
+};
 use super::{ExportError, ExportFormat, ImportError, ImportFormat};
 use crate::model::request::{GraphqlConfig, HttpRequestConfig, RequestSpec};
 
@@ -33,6 +37,33 @@ impl ImportFormat for PostmanImporter {
         for v in &coll.variable {
             if !v.key.is_empty() {
                 spec.variables.insert(v.key.clone(), v.value.clone());
+            }
+        }
+        // Orbit's lossless metadata extension: variables + workspace global variables.
+        if let Some(meta) = coll.orbit_export.as_ref().and_then(|v| v.as_object()) {
+            spec.variables = meta
+                .get("variables")
+                .and_then(|vars| {
+                    serde_json::from_value::<HashMap<String, String>>(vars.clone()).ok()
+                })
+                .unwrap_or_default();
+            spec.global_variables = meta
+                .get("globalVariables")
+                .and_then(|globals| {
+                    serde_json::from_value::<HashMap<String, String>>(globals.clone()).ok()
+                })
+                .unwrap_or_default();
+            if let Some(models) = meta.get("models") {
+                if let Ok(parsed) =
+                    serde_json::from_value::<Vec<super::ir::ModelSpec>>(models.clone())
+                {
+                    spec.models = parsed;
+                }
+            }
+            if let Some(auth) = meta.get("auth").filter(|v| !v.is_null()) {
+                if let Ok(parsed) = serde_json::from_value::<AuthSpec>(auth.clone()) {
+                    spec.auth = Some(parsed);
+                }
             }
         }
         let coll_auth = coll.auth.as_ref().and_then(auth_to_spec);
@@ -60,15 +91,45 @@ impl ExportFormat for PostmanImporter {
             let node = endpoint_to_pm_item(ep);
             insert_nested(&mut item, &ep.group, 0, node);
         }
-        let collection = json!({
-            "info": {
+        // Standard collection variables (collection variables + workspace globals so external
+        // Postman users can see/edit them). The exact distinction is preserved in x-orbit-export.
+        let mut vars: BTreeMap<String, String> =
+            spec.global_variables.clone().into_iter().collect();
+        vars.extend(spec.variables.clone());
+        let variable: Vec<Value> = vars
+            .into_iter()
+            .map(|(k, v)| json!({ "key": k, "value": v }))
+            .collect();
+        let mut meta = Map::new();
+        meta.insert("version".into(), json!(ORBIT_EXPORT_VERSION));
+        if !spec.variables.is_empty() {
+            meta.insert("variables".into(), json!(spec.variables));
+        }
+        if !spec.global_variables.is_empty() {
+            meta.insert("globalVariables".into(), json!(spec.global_variables));
+        }
+        if !spec.models.is_empty() {
+            meta.insert("models".into(), json!(spec.models));
+        }
+        if let Some(auth) = &spec.auth {
+            meta.insert("auth".into(), json!(auth));
+        }
+        let mut collection = Map::new();
+        collection.insert(
+            "info".into(),
+            json!({
                 "name": spec.name,
                 "description": spec.description,
                 "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
-            },
-            "item": item,
-        });
-        serde_json::to_string_pretty(&collection).map_err(|e| ExportError::Serialize(e.to_string()))
+            }),
+        );
+        collection.insert("item".into(), json!(item));
+        if !variable.is_empty() {
+            collection.insert("variable".into(), json!(variable));
+        }
+        collection.insert(ORBIT_EXPORT_EXTENSION.into(), Value::Object(meta));
+        serde_json::to_string_pretty(&Value::Object(collection))
+            .map_err(|e| ExportError::Serialize(e.to_string()))
     }
 }
 
@@ -82,6 +143,8 @@ struct PostmanCollection {
     variable: Vec<PostmanVariable>,
     #[serde(default)]
     auth: Option<PostmanAuth>,
+    #[serde(rename = "x-orbit-export", default)]
+    orbit_export: Option<Value>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -183,6 +246,15 @@ struct PostmanRequest {
     /// Saved response examples
     #[serde(default)]
     response: Vec<PostmanResponse>,
+    /// Orbit lossless request definition extension
+    #[serde(rename = "x-orbit-request", default)]
+    orbit_request: Option<Value>,
+    /// Orbit model reference extension (name of the linked data model)
+    #[serde(rename = "x-orbit-model-ref", default)]
+    orbit_model_ref: Option<String>,
+    /// Orbit mock interface definitions extension
+    #[serde(rename = "x-orbit-mocks", default)]
+    orbit_mocks: Option<Value>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -466,6 +538,15 @@ fn flatten_items(
                         });
                     }
                 }
+                if let Some(def) = &req.orbit_request {
+                    ep.extensions
+                        .insert(ORBIT_REQUEST_EXTENSION.to_string(), def.clone());
+                }
+                ep.model_ref = req.orbit_model_ref.clone().filter(|m| !m.is_empty());
+                if let Some(mocks) = req.orbit_mocks.as_ref().filter(|v| v.is_array()) {
+                    ep.extensions
+                        .insert(ORBIT_MOCKS_EXTENSION.to_string(), mocks.clone());
+                }
                 out.push(ep);
             }
         }
@@ -569,6 +650,15 @@ fn endpoint_to_pm_item(ep: &EndpointSpec) -> Value {
     }
     if !events.is_empty() {
         item.insert("event".into(), json!(events));
+    }
+    if let Some(def) = ep.extensions.get(ORBIT_REQUEST_EXTENSION) {
+        item.insert(ORBIT_REQUEST_DOC_EXTENSION.into(), def.clone());
+    }
+    if let Some(model_ref) = ep.model_ref.as_deref().filter(|m| !m.is_empty()) {
+        item.insert("x-orbit-model-ref".into(), json!(model_ref));
+    }
+    if let Some(mocks) = ep.extensions.get(ORBIT_MOCKS_EXTENSION) {
+        item.insert(ORBIT_MOCKS_DOC_EXTENSION.into(), mocks.clone());
     }
     Value::Object(item)
 }
@@ -917,5 +1007,38 @@ mod tests {
         );
         let item = endpoint_to_pm_item(&raw_ep);
         assert_eq!(item["request"]["body"]["mode"], "raw");
+    }
+
+    #[test]
+    fn test_postman_collection_and_global_variables_roundtrip() {
+        let mut spec = ApiSpec::new("Vars");
+        spec.variables.insert("collection_var".into(), "c".into());
+        spec.global_variables
+            .insert("global_var".into(), "g".into());
+        let out = PostmanImporter.export(&spec).unwrap();
+        // Both appear in the standard Postman `variable` array for external compatibility.
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let keys: Vec<&str> = doc["variable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"collection_var"));
+        assert!(keys.contains(&"global_var"));
+        // Re-import keeps the collection/global distinction via x-orbit-export.
+        let parsed = PostmanImporter.parse(&out).unwrap();
+        assert_eq!(
+            parsed.variables.get("collection_var").map(String::as_str),
+            Some("c")
+        );
+        assert!(!parsed.variables.contains_key("global_var"));
+        assert_eq!(
+            parsed
+                .global_variables
+                .get("global_var")
+                .map(String::as_str),
+            Some("g")
+        );
     }
 }

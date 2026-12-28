@@ -244,6 +244,7 @@ fn parse_oas3(api: &Value) -> ApiSpec {
                 ep.responses = extract_responses_oas3(&op["responses"], api);
                 ep.pre_script = opt_script(op, PRE_SCRIPT_KEYS);
                 ep.post_script = opt_script(op, POST_SCRIPT_KEYS);
+                attach_request_extension(&mut ep, op);
                 if op
                     .get("deprecated")
                     .and_then(|v| v.as_bool())
@@ -274,6 +275,7 @@ fn parse_oas3(api: &Value) -> ApiSpec {
     if let Some(w) = api.get("webhooks") {
         spec.extensions.insert("webhooks".into(), w.clone());
     }
+    read_orbit_meta(&mut spec, api);
     spec
 }
 
@@ -456,6 +458,7 @@ fn parse_sw2(api: &Value) -> Result<ApiSpec, ImportError> {
                 ep.responses = extract_responses_sw2(&op["responses"], api);
                 ep.pre_script = opt_script(op, PRE_SCRIPT_KEYS);
                 ep.post_script = opt_script(op, POST_SCRIPT_KEYS);
+                attach_request_extension(&mut ep, op);
                 spec.endpoints.push(ep);
             }
         }
@@ -474,6 +477,7 @@ fn parse_sw2(api: &Value) -> Result<ApiSpec, ImportError> {
             });
         }
     }
+    read_orbit_meta(&mut spec, api);
     Ok(spec)
 }
 

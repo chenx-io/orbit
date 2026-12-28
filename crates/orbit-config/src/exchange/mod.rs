@@ -20,7 +20,11 @@ mod postman;
 mod shell;
 
 pub use endpoint::{ImportParseResult, ImportedEndpoint, ImportedResponse, ImportedSchema};
-pub use ir::{ApiSpec, AuthSpec, EndpointSpec, ModelSpec, ResponseSpec};
+pub use ir::{
+    ApiSpec, AuthSpec, EndpointSpec, ModelSpec, ResponseSpec, ORBIT_EXPORT_EXTENSION,
+    ORBIT_EXPORT_VERSION, ORBIT_MOCKS_DOC_EXTENSION, ORBIT_MOCKS_EXTENSION,
+    ORBIT_REQUEST_DOC_EXTENSION, ORBIT_REQUEST_EXTENSION,
+};
 
 use crate::model::plan::TestPlan;
 

@@ -5,13 +5,15 @@ import type {
   AuthConfig,
   CollectionItem,
   HttpRequest,
+  MockInterface,
   ResponseDef,
   Tab,
 } from "@/data/types";
 import { createRequest, isHttpRequest, requestProtocol } from "@/data/types";
 import { seedRequests, uid } from "@/data/seed";
 import { t, tFormat } from "@/lib/localeDict";
-import { saveNow } from "@/lib/persistence";
+import { invalidateMockRulesCache, saveNow } from "@/lib/persistence";
+import { saveMockInterface } from "@/lib/bridge/mock";
 import {
   addToFolder,
   findFolderNode,
@@ -45,6 +47,10 @@ export interface ImportEndpoint {
   prereqScript?: string;
   /** Post-response script (Postman event test / OpenAPI x- extension) */
   postreqScript?: string;
+  /** Complete lossless source request definition (Orbit-exported documents) */
+  definition?: Partial<HttpRequest> | null;
+  /** Mock interface definitions attached to the endpoint (Orbit-exported documents) */
+  mocks?: Partial<MockInterface>[];
 }
 
 export interface RequestSlice {
@@ -144,6 +150,52 @@ function buildResponses(
   }));
 }
 
+/** Restore mock interfaces imported with requests: rebind to the new request id / workspace and persist. */
+function restoreImportedMocks(
+  items: { requestId: string; mocks: Partial<MockInterface>[] }[],
+  workspaceId: string | null,
+): void {
+  void (async () => {
+    for (const { requestId, mocks } of items) {
+      for (const raw of mocks) {
+        if (!raw || !raw.method || !raw.path) continue;
+        try {
+          await saveMockInterface({
+            requestId,
+            workspaceId: workspaceId ?? undefined,
+            method: raw.method,
+            path: raw.path,
+            enabled: raw.enabled ?? true,
+            expectations: (raw.expectations ?? []).map((e) => ({
+              id: e.id || uid("exp"),
+              name: e.name ?? "",
+              enabled: e.enabled ?? true,
+              conditions: (e.conditions ?? []).map((c) => ({
+                location: c.location ?? "query",
+                name: c.name ?? "",
+                op: c.op ?? "equals",
+                value: c.value ?? "",
+              })),
+              ipCondition: {
+                enabled: e.ipCondition?.enabled ?? false,
+                ip: e.ipCondition?.ip ?? "",
+              },
+              status: e.status ?? 200,
+              headers: e.headers ?? {},
+              body: e.body ?? "",
+              delayMs: e.delayMs ?? 0,
+            })),
+          });
+        } catch (e) {
+          console.warn("[import] failed to restore mock interface", e);
+        }
+      }
+    }
+    invalidateMockRulesCache();
+    void saveNow();
+  })();
+}
+
 export const createRequestSlice: StateCreator<
   AppState,
   [],
@@ -185,6 +237,9 @@ export const createRequestSlice: StateCreator<
             // Pre/post scripts (written when importing Postman events / OpenAPI x- extensions)
             prereqScript: partial?.prereqScript ?? "",
             postreqScript: partial?.postreqScript ?? "",
+            requestFormat: partial?.requestFormat,
+            responseFormat: partial?.responseFormat,
+            assertions: partial?.assertions ?? [],
             // Pre-actions form one ordered list (including the built-in interpolation node); post-actions are a separate list
             preActions: partial?.preActions ?? [],
             postActions: partial?.postActions ?? [],
@@ -391,81 +446,98 @@ export const createRequestSlice: StateCreator<
     // created: newly created requests (need tree nodes inserted); overwritten: already in the collection, content updated only (no new nodes)
     const created: { requestId: string; group: string }[] = [];
     const overwritten: string[] = [];
+    // Mock interface definitions carried by imported endpoints, saved after request IDs are known
+    const pendingMocks: {
+      requestId: string;
+      mocks: Partial<MockInterface>[];
+    }[] = [];
     for (const ep of endpoints) {
       const dedupKey = `${ep.method}|${ep.name}`;
       const ct = ep.contentType || "";
       const bodyMode = inferBodyMode(ct);
       // Match modelRef to imported model ID
+      const definition =
+        ep.definition && typeof ep.definition === "object"
+          ? ep.definition
+          : null;
       const modelId =
-        ep.modelRef && modelIds ? (modelIds[ep.modelRef] ?? null) : null;
+        ep.modelRef && modelIds
+          ? (modelIds[ep.modelRef] ?? null)
+          : (definition?.modelId ?? null);
       const auth = buildAuth(ep);
       const responses = buildResponses(ep.responses);
-      if (keyToId[dedupKey]) {
-        // An endpoint with the same name and method exists in this collection → overwrite (dedup: no duplicate entry, no duplicate node insertion)
-        const existingId = keyToId[dedupKey];
-        set((s) => ({
-          requests: {
-            ...s.requests,
-            [existingId]: {
-              ...s.requests[existingId],
-              name: ep.name || s.requests[existingId].name,
-              method: ep.method,
-              url: ep.url,
-              headers: Object.entries(ep.headers).map(([key, value]) => ({
+      // When the lossless definition is present, restore every field exactly as exported
+      // (bodyByMode, form params, binary file, actions, cookies, assertions, scripts, ...).
+      const importedFields: Partial<HttpRequest> = definition
+        ? {
+            ...definition,
+            name: ep.name || definition.name || t("request.imported"),
+            method: definition.method ?? ep.method,
+            url: definition.url ?? ep.url,
+            body: definition.body ?? ep.body,
+            bodyMode: definition.bodyMode ?? bodyMode,
+            contentType: definition.contentType ?? ct,
+            modelId,
+            responses: definition.responses ?? responses,
+          }
+        : {
+            name: ep.name || t("request.imported"),
+            method: ep.method,
+            url: ep.url,
+            headers: Object.entries(ep.headers).map(([key, value]) => ({
+              id: uid("kv"),
+              key,
+              value,
+              enabled: true,
+            })),
+            queryParams: Object.entries(ep.queryParams || {}).map(
+              ([key, value]) => ({
                 id: uid("kv"),
                 key,
                 value,
                 enabled: true,
-              })),
-              queryParams: Object.entries(ep.queryParams || {}).map(
-                ([key, value]) => ({
-                  id: uid("kv"),
-                  key,
-                  value,
-                  enabled: true,
-                }),
-              ),
-              body: ep.body,
-              bodyByMode: { [bodyMode]: ep.body },
-              contentType: ct,
-              bodyMode,
-              modelId,
-              auth,
-              responses,
-              prereqScript: ep.prereqScript,
-              postreqScript: ep.postreqScript,
+              }),
+            ),
+            body: ep.body,
+            bodyByMode: { [bodyMode]: ep.body },
+            contentType: ct,
+            bodyMode,
+            modelId,
+            auth,
+            responses,
+            prereqScript: ep.prereqScript,
+            postreqScript: ep.postreqScript,
+          };
+      if (keyToId[dedupKey]) {
+        // An endpoint with the same name and method exists in this collection → overwrite (dedup: no duplicate entry, no duplicate node insertion)
+        const existingId = keyToId[dedupKey];
+        set((s) => {
+          const merged: HttpRequest = {
+            ...(s.requests[existingId] as HttpRequest),
+            ...importedFields,
+            id: existingId,
+            name: importedFields.name || s.requests[existingId].name,
+          };
+          return {
+            requests: {
+              ...s.requests,
+              [existingId]: merged,
             },
-          },
-          tabs: s.tabs.map((t) =>
-            t.requestId === existingId ? { ...t, dirty: false } : t,
-          ),
-        }));
-        overwritten.push(existingId);
-      } else {
-        const id = get().addRequest({
-          name: ep.name || t("request.imported"),
-          method: ep.method,
-          url: ep.url,
-          headers: Object.entries(ep.headers).map(([key, value]) => ({
-            id: uid("kv"),
-            key,
-            value,
-            enabled: true,
-          })),
-          queryParams: Object.entries(ep.queryParams || {}).map(
-            ([key, value]) => ({ id: uid("kv"), key, value, enabled: true }),
-          ),
-          body: ep.body,
-          bodyByMode: { [bodyMode]: ep.body },
-          contentType: ct,
-          bodyMode,
-          modelId,
-          auth,
-          responses,
-          prereqScript: ep.prereqScript,
-          postreqScript: ep.postreqScript,
+            tabs: s.tabs.map((t) =>
+              t.requestId === existingId ? { ...t, dirty: false } : t,
+            ),
+          };
         });
+        overwritten.push(existingId);
+        if (ep.mocks && ep.mocks.length > 0) {
+          pendingMocks.push({ requestId: existingId, mocks: ep.mocks });
+        }
+      } else {
+        const id = get().addRequest(importedFields);
         created.push({ requestId: id, group: ep.group || "" });
+        if (ep.mocks && ep.mocks.length > 0) {
+          pendingMocks.push({ requestId: id, mocks: ep.mocks });
+        }
       }
     }
 
@@ -566,6 +638,9 @@ export const createRequestSlice: StateCreator<
     // Open the first imported/updated request (prefer newly created; when all are overwrites, open the first overwritten one)
     const firstToOpen = created[0]?.requestId ?? overwritten[0];
     if (firstToOpen) get().openTab(firstToOpen);
+    if (pendingMocks.length > 0) {
+      restoreImportedMocks(pendingMocks, get().activeWorkspaceId);
+    }
     void saveNow();
   },
   openTab: (requestId) => {

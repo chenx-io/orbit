@@ -25,7 +25,7 @@ import {
 import { KeyValueEditor } from "@/components/common/KeyValueEditor";
 import { DynamicValuePicker } from "@/components/common/DynamicValuePicker";
 import { useT } from "@/lib/i18n";
-import { saveNow } from "@/lib/persistence";
+import { invalidateMockRulesCache, saveNow } from "@/lib/persistence";
 import { getMockRules, saveMockInterface } from "@/lib/bridge";
 import { useAppStore } from "@/store/useStore";
 import { uid } from "@/data/seed";
@@ -517,6 +517,7 @@ export function MockInterfaceEditor({
       await saveMockInterface(next);
       await reload();
       // Mock rules live in backend memory and don't trigger frontend store changes; explicitly merge the latest rules into the local snapshot here
+      invalidateMockRulesCache();
       void saveNow();
     } finally {
       setSaving(false);

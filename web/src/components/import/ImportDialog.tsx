@@ -52,6 +52,7 @@ export function ImportDialog() {
   const addScenario = useAppStore((s) => s.addScenario);
   const addModel = useAppStore((s) => s.addModel);
   const updateModel = useAppStore((s) => s.updateModel);
+  const updateGlobalVariables = useAppStore((s) => s.updateGlobalVariables);
 
   const [tab, setTab] = useState<ImportFormat>("curl");
   const [raw, setRaw] = useState("");
@@ -153,6 +154,16 @@ export function ImportDialog() {
   const doImport = () => {
     if (!parseResult) return;
 
+    // Restore variables carried by the exported document (collection variables + workspace globals).
+    const importedVars = {
+      ...(parseResult.variables ?? {}),
+      ...(parseResult.global_variables ?? {}),
+    };
+    if (Object.keys(importedVars).length > 0) {
+      const current = useAppStore.getState().globalVariables ?? {};
+      updateGlobalVariables({ ...current, ...importedVars });
+    }
+
     // Scenario mode: create a new scenario
     if (importAsScenario) {
       addScenario(
@@ -176,6 +187,8 @@ export function ImportDialog() {
           responses: ep.responses || [],
           prereqScript: ep.pre_script || "",
           postreqScript: ep.post_script || "",
+          definition: ep.definition,
+          mocks: ep.mocks,
         })),
         targetCollectionId || undefined,
         targetFolderId || null,
@@ -205,6 +218,8 @@ export function ImportDialog() {
         responses: ep.responses || [],
         prereqScript: ep.pre_script || "",
         postreqScript: ep.post_script || "",
+        definition: ep.definition,
+        mocks: ep.mocks,
       }));
     const createdModelIds: Record<string, string> = {};
 

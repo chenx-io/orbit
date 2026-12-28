@@ -19,6 +19,20 @@ use crate::model::plan::{Executor, Scenario, TestPlan};
 use crate::model::request::RequestSpec;
 use crate::model::step::Step;
 
+/// Extension key used inside `EndpointSpec.extensions` to preserve the complete, lossless
+/// source request definition (for Orbit-produced documents and re-imports).
+pub const ORBIT_REQUEST_EXTENSION: &str = "orbit_request";
+/// Document-level extension key written by Orbit exporters (variables, global variables, ...).
+pub const ORBIT_EXPORT_EXTENSION: &str = "x-orbit-export";
+/// Operation/item-level extension key written by Orbit exporters (complete request definition).
+pub const ORBIT_REQUEST_DOC_EXTENSION: &str = "x-orbit-request";
+/// Internal extension key for mock interface definitions attached to an endpoint.
+pub const ORBIT_MOCKS_EXTENSION: &str = "orbit_mocks";
+/// Operation/item-level extension key written by Orbit exporters (mock interface definitions).
+pub const ORBIT_MOCKS_DOC_EXTENSION: &str = "x-orbit-mocks";
+/// Version of the Orbit roundtrip extension payload.
+pub const ORBIT_EXPORT_VERSION: u32 = 1;
+
 /// Unified import/export intermediate representation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSpec {
@@ -27,6 +41,9 @@ pub struct ApiSpec {
     pub description: Option<String>,
     #[serde(default)]
     pub variables: HashMap<String, String>,
+    /// Workspace-level global variables (Orbit export roundtrip).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub global_variables: HashMap<String, String>,
     #[serde(default)]
     pub endpoints: Vec<EndpointSpec>,
     /// Data models (openapi schema / proto message, etc.)
@@ -52,6 +69,7 @@ impl ApiSpec {
             name: name.into(),
             description: None,
             variables: HashMap::new(),
+            global_variables: HashMap::new(),
             endpoints: Vec::new(),
             models: Vec::new(),
             auth: None,
@@ -213,7 +231,11 @@ impl From<ApiSpec> for TestPlan {
         TestPlan {
             name: spec.name.clone(),
             environments: Vec::new(),
-            variables: spec.variables,
+            variables: {
+                let mut vars = spec.global_variables;
+                vars.extend(spec.variables);
+                vars
+            },
             datasources: Vec::new(),
             thresholds: Vec::new(),
             scenarios: vec![Scenario {
@@ -292,6 +314,8 @@ pub(crate) fn method_of(request: &RequestSpec) -> Option<&str> {
 impl From<ApiSpec> for ImportParseResult {
     fn from(spec: ApiSpec) -> Self {
         let global_auth = spec.auth.clone();
+        let variables = spec.variables.clone();
+        let global_variables = spec.global_variables.clone();
         let endpoints = spec
             .endpoints
             .into_iter()
@@ -305,7 +329,12 @@ impl From<ApiSpec> for ImportParseResult {
                 schema_json: m.schema,
             })
             .collect();
-        ImportParseResult { endpoints, schemas }
+        ImportParseResult {
+            endpoints,
+            schemas,
+            variables,
+            global_variables,
+        }
     }
 }
 
@@ -345,7 +374,14 @@ fn endpoint_to_imported(
         })
         .collect();
 
-    Some(ImportedEndpoint {
+    let definition = ep.extensions.get(ORBIT_REQUEST_EXTENSION).cloned();
+    let mocks = ep
+        .extensions
+        .get(ORBIT_MOCKS_EXTENSION)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut imported = ImportedEndpoint {
         name: ep.name,
         method: h.method.clone(),
         url: h.url.clone(),
@@ -362,7 +398,114 @@ fn endpoint_to_imported(
         responses,
         pre_script: ep.pre_script.unwrap_or_default(),
         post_script: ep.post_script.unwrap_or_default(),
-    })
+        definition: definition.clone(),
+        mocks,
+    };
+    // When the document carries Orbit's lossless request extension, restore the exact
+    // request definition into the flat preview fields as well (scripts/body/headers/...).
+    if let Some(def) = &definition {
+        apply_definition_to_imported(&mut imported, def);
+    }
+    Some(imported)
+}
+
+/// Overlay the lossless Orbit request JSON onto the flat display model.
+fn apply_definition_to_imported(imported: &mut ImportedEndpoint, def: &Value) {
+    fn str_field<'a>(def: &'a Value, key: &str) -> Option<&'a str> {
+        def.get(key).and_then(|v| v.as_str())
+    }
+    if let Some(name) = str_field(def, "name").filter(|s| !s.is_empty()) {
+        imported.name = name.to_string();
+    }
+    if let Some(method) = str_field(def, "method") {
+        imported.method = method.to_string();
+    }
+    if let Some(url) = str_field(def, "url") {
+        imported.url = url.to_string();
+    }
+    if let Some(headers) = def.get("headers").and_then(|v| v.as_array()) {
+        imported.headers = headers
+            .iter()
+            .filter(|h| h.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .filter_map(|h| {
+                let key = h.get("key")?.as_str()?;
+                if key.is_empty() {
+                    return None;
+                }
+                let value = h.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect();
+    }
+    if let Some(params) = def.get("queryParams").and_then(|v| v.as_array()) {
+        imported.query_params = params
+            .iter()
+            .filter(|p| p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .filter_map(|p| {
+                let key = p.get("key")?.as_str()?;
+                if key.is_empty() {
+                    return None;
+                }
+                let value = p.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                Some((key.to_string(), value.to_string()))
+            })
+            .collect();
+    }
+    if let Some(body) = str_field(def, "body") {
+        imported.body = body.to_string();
+    }
+    if let Some(ct) = str_field(def, "contentType") {
+        imported.content_type = ct.to_string();
+    }
+    if let Some(pre) = str_field(def, "prereqScript") {
+        imported.pre_script = pre.to_string();
+    }
+    if let Some(post) = str_field(def, "postreqScript") {
+        imported.post_script = post.to_string();
+    }
+    if let Some(auth) = def.get("auth") {
+        if let Some(t) = auth.get("type").and_then(|v| v.as_str()) {
+            imported.auth_type = t.to_string();
+        }
+        imported.auth_key_name = auth
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        imported.auth_add_to = auth
+            .get("addTo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    if let Some(responses) = def.get("responses").and_then(|v| v.as_array()) {
+        let parsed: Vec<ImportedResponse> = responses
+            .iter()
+            .filter_map(|r| {
+                let status = r.get("status").and_then(|v| v.as_u64())? as u16;
+                if status == 0 {
+                    return None;
+                }
+                Some(ImportedResponse {
+                    status,
+                    name: r
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    body: r
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    schema: r.get("schema").cloned().filter(|v| !v.is_null()),
+                })
+            })
+            .collect();
+        if !parsed.is_empty() {
+            imported.responses = parsed;
+        }
+    }
 }
 
 /// Request body -> frontend display string (objects to pretty JSON; strings as-is)

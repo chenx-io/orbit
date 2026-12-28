@@ -39,6 +39,14 @@ pub struct ImportedEndpoint {
     /// Post script (OpenAPI: operation-level x-orbit-postrequest extension; Postman: event.listen == "test")
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub post_script: String,
+    /// Complete lossless source request definition (present when the document was exported by Orbit).
+    /// The frontend uses this to restore every field (body modes, actions, auth, cookies, disabled rows, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<Value>,
+    /// Mock interface definitions attached to the request (present when the document was exported by Orbit).
+    /// The frontend restores them and rebinds `requestId` / `workspaceId` to the imported request/workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mocks: Vec<Value>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -61,4 +69,10 @@ pub struct ImportedSchema {
 pub struct ImportParseResult {
     pub endpoints: Vec<ImportedEndpoint>,
     pub schemas: Vec<ImportedSchema>,
+    /// Collection-level variables (e.g. Postman `variable` array / Orbit export extension)
+    #[serde(default)]
+    pub variables: HashMap<String, String>,
+    /// Workspace-level global variables included in the exported document
+    #[serde(default)]
+    pub global_variables: HashMap<String, String>,
 }
