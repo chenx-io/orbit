@@ -214,7 +214,10 @@ export function AiDrawer() {
               reverted={reverted}
               onRevertProposal={(id) => void revertProposal(id)}
               onRevertTurn={(turnId) => void revertTurn(turnId)}
-              onDecide={(callId, allow) => void approve(callId, allow)}
+              onDecide={(callId, allow, remember) =>
+                void approve(callId, allow, remember)
+              }
+              onRewind={(index, text) => void send(text, index)}
             />
           )}
 

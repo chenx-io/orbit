@@ -170,10 +170,21 @@ export interface AiSlice {
   aiSetMode: (mode: AiMode) => Promise<void>;
   /** "Start implementing": switch to Agent mode and continue from the confirmed plan */
   aiImplementPlan: () => Promise<void>;
-  aiSend: (text: string) => Promise<void>;
+  /**
+   * Send a user message. With `rewindTo` (retry / edit-resend) the session's messages from that index on are dropped
+   * before appending `text`, so the model never sees the discarded branch.
+   */
+  aiSend: (text: string, rewindTo?: number) => Promise<void>;
   aiStop: () => Promise<void>;
-  /** Authorization decision for execution-type tools (write operations do not go through here) */
-  aiApprove: (callId: string, allow: boolean) => Promise<void>;
+  /**
+   * Authorization decision for execution-type tools (write operations do not go through here).
+   * `remember` = "always allow for this session": the backend skips the prompt for this tool in this session.
+   */
+  aiApprove: (
+    callId: string,
+    allow: boolean,
+    remember?: boolean,
+  ) => Promise<void>;
   /** Subscribe to the event stream (returns an unsubscribe function) */
   aiAttachEvents: () => () => void;
 }
@@ -460,7 +471,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     await get().aiSend(tFormat("ai.plan.startMessage", plan.title));
   },
 
-  aiSend: async (text) => {
+  aiSend: async (text, rewindTo) => {
     const trimmed = text.trim();
     // Streaming belongs to the viewed session: sending again while it runs would hit the backend's one-turn-per-session guard
     if (!trimmed || get().aiSubmitting || get().aiStreaming) return;
@@ -496,9 +507,15 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
         mode: session?.mode ?? get().aiPrefs.mode,
         model: session?.model ?? (get().aiPrefs.model || null),
         providerId: get().aiPrefs.providerId ?? null,
+        rewindTo: rewindTo ?? null,
       });
-      // Optimistically show the user message (the session is persisted by Rust and reloaded when the turn ends)
+      // Optimistically show the user message (the session is persisted by Rust and reloaded when the turn ends).
+      // On retry / edit-resend the discarded branch is dropped locally as well, matching the backend truncation.
       const current = get().aiSession;
+      const kept =
+        rewindTo !== undefined && current
+          ? current.messages.slice(0, rewindTo)
+          : (current?.messages ?? []);
       set({
         aiTurnId: res.turnId,
         aiStreaming: true,
@@ -507,7 +524,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
           ? {
               ...current,
               messages: [
-                ...current.messages,
+                ...kept,
                 { role: "user", text: trimmed, at: Date.now() },
               ],
             }
@@ -541,9 +558,9 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     }
   },
 
-  aiApprove: async (callId, allow) => {
+  aiApprove: async (callId, allow, remember) => {
     try {
-      await aiApproveTool(callId, allow);
+      await aiApproveTool(callId, allow, undefined, remember);
       if (allow) {
         set({
           aiToolCards: get().aiToolCards.map((c) =>

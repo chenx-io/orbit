@@ -55,12 +55,14 @@ export interface ToolCallCardProps {
    * Today only execution-type tools reach the pending state: writes persist directly in Agent mode and
    * Ask / Plan modes have no write tools at all.
    */
-  onDecide?: (allow: boolean) => void;
+  /** `remember` = "always allow this tool in this session" (only meaningful when allowing) */
+  onDecide?: (allow: boolean, remember?: boolean) => void;
 }
 
 export function ToolCallCard({ card, onDecide }: ToolCallCardProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
+  const [remember, setRemember] = useState(false);
   const Icon = iconFor(card.name);
   const meta = statusMeta(card.status);
   const StatusIcon = meta.icon;
@@ -110,13 +112,22 @@ export function ToolCallCard({ card, onDecide }: ToolCallCardProps) {
       </button>
 
       {pending && onDecide && (
-        <div className="flex flex-wrap items-center gap-1.5 border-t border-border px-2 py-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border px-2 py-1">
           <span className="text-xs text-warning">{t("ai.approval.hint")}</span>
+          <label className="flex cursor-pointer items-center gap-1 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+              className="h-3 w-3 accent-primary"
+            />
+            {t("ai.approval.remember")}
+          </label>
           <div className="ml-auto flex items-center gap-1">
             <Button size="xs" variant="ghost" onClick={() => onDecide(false)}>
               {t("ai.approval.reject")}
             </Button>
-            <Button size="xs" onClick={() => onDecide(true)}>
+            <Button size="xs" onClick={() => onDecide(true, remember)}>
               <Check className="h-3 w-3" />
               {t("ai.approval.allow")}
             </Button>

@@ -11,7 +11,7 @@
 //! 3. write operations first `preview` a proposal card (not persisted), and only write after the frontend's `ai_approve_tool` resolves the oneshot;
 //! 4. on completion, append this turn's new messages to the session and persist, and the frontend reloads the session after receiving `TurnFinished`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,6 +46,8 @@ pub struct AiState {
     turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
     /// Tools awaiting authorization: call_id -> (owning turn, decision channel).
     approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    /// "Always allow for this session" whitelist: (session id, tool name). In-process only: restarting the app asks again.
+    session_allows: Arc<Mutex<HashSet<(String, String)>>>,
     /// Applied AI writes that can still be undone, in application order (proposal id -> inverse op).
     /// In-process only: it lives exactly as long as the change cards in the current run.
     applied: ai_host::AppliedWrites,
@@ -60,6 +62,9 @@ struct ActiveTurn {
 /// A tool call waiting for the user's confirmation.
 struct PendingApproval {
     turn_id: String,
+    /// Session / tool name, recorded so "always allow" can whitelist the pair when the user ticks it.
+    session_id: String,
+    tool_name: String,
     tx: oneshot::Sender<Approval>,
 }
 
@@ -75,6 +80,7 @@ impl AiState {
             bus: EventBus::with_capacity(8192),
             turns: Arc::new(Mutex::new(HashMap::new())),
             approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allows: Arc::new(Mutex::new(HashSet::new())),
             applied: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -94,11 +100,21 @@ impl AiState {
 struct UiApprover {
     /// Turn this approver serves; recorded with each pending entry so a finishing turn only clears its own approvals.
     turn_id: String,
+    /// Session this turn belongs to: keys the "always allow" whitelist together with the tool name.
+    session_id: String,
     approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+    session_allows: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 #[async_trait::async_trait]
 impl Approver for UiApprover {
+    fn preapproved(&self, call: &orbit_ai::ToolCall, _kind: orbit_ai::ToolKind) -> bool {
+        self.session_allows
+            .try_lock()
+            .map(|set| set.contains(&(self.session_id.clone(), call.name.clone())))
+            .unwrap_or(false)
+    }
+
     async fn request(
         &self,
         call: &orbit_ai::ToolCall,
@@ -110,6 +126,8 @@ impl Approver for UiApprover {
             call.id.clone(),
             PendingApproval {
                 turn_id: self.turn_id.clone(),
+                session_id: self.session_id.clone(),
+                tool_name: call.name.clone(),
                 tx,
             },
         );
@@ -151,6 +169,10 @@ pub struct StartTurnRequest {
     /// Override credential id (defaults to the provider_id in prefs).
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// Retry / edit-resend: drop the session's messages from this index on before appending the new user message.
+    /// `None` = continue the conversation as-is. Out-of-range values are rejected instead of silently truncating.
+    #[serde(default)]
+    pub rewind_to: Option<usize>,
 }
 
 /// Start result.
@@ -377,6 +399,19 @@ pub fn ai_session_save(state: State<'_, AppState>, session: AiSession) -> Result
         .map_err(|e| e.user_message())
 }
 
+/// Retry / edit-resend: drop everything from `idx` on. An out-of-range index is an error rather than a silent
+/// full wipe (a stale frontend index must never erase the whole conversation).
+fn rewind_session(session: &mut AiSession, idx: usize) -> Result<(), String> {
+    if idx > session.messages.len() {
+        return Err(format!(
+            "cannot rewind to message {idx}: this session has only {} message(s)",
+            session.messages.len()
+        ));
+    }
+    session.messages.truncate(idx);
+    Ok(())
+}
+
 /// Delete a session.
 #[tauri::command]
 pub fn ai_session_delete(state: State<'_, AppState>, id: String) -> Result<bool, String> {
@@ -388,6 +423,10 @@ pub fn ai_session_delete(state: State<'_, AppState>, id: String) -> Result<bool,
                 active.token.cancel();
             }
         }
+    }
+    // Drop the session's "always allow" entries along with it (session ids are never reused).
+    if let Ok(mut set) = state.ai.session_allows.try_lock() {
+        set.retain(|(session_id, _)| session_id != &id);
     }
     state.ai.sessions.delete(&id).map_err(|e| e.user_message())
 }
@@ -629,6 +668,15 @@ pub async fn ai_start_turn(
         );
     }
 
+    // Retry / edit-resend: rewind before appending. Done only now, after every check above has passed, so a rejected
+    // request never mutates the stored history.
+    if let Some(idx) = request.rewind_to {
+        if let Err(e) = rewind_session(&mut session, idx) {
+            state.ai.turns.lock().await.remove(&turn_id);
+            return Err(e);
+        }
+    }
+
     // Every validation passed: now it is safe to record the user message and persist the session.
     if session.title.is_empty() {
         session.title = orbit_ai::session::derive_title(&request.text);
@@ -676,7 +724,9 @@ pub async fn ai_start_turn(
         host,
         Arc::new(UiApprover {
             turn_id: turn_id.clone(),
+            session_id: session.id.clone(),
             approvals: state.ai.approvals.clone(),
+            session_allows: state.ai.session_allows.clone(),
         }),
         state.ai.bus.sink(None),
         AgentLimits {
@@ -760,11 +810,21 @@ pub async fn ai_approve_tool(
     call_id: String,
     allow: bool,
     note: Option<String>,
+    remember: Option<bool>,
 ) -> Result<bool, String> {
     let pending = state.ai.approvals.lock().await.remove(&call_id);
     let Some(pending) = pending else {
         return Ok(false);
     };
+    // "Always allow" applies to this session + tool name only; denied calls are never remembered.
+    if allow && remember == Some(true) {
+        state
+            .ai
+            .session_allows
+            .lock()
+            .await
+            .insert((pending.session_id.clone(), pending.tool_name.clone()));
+    }
     let approval = if allow {
         Approval::allow()
     } else {
@@ -894,6 +954,64 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    /// "Always allow for this session" is keyed by (session, tool name): another session or another tool still asks,
+    /// and the whitelist is cleared when the session is deleted.
+    #[tokio::test]
+    async fn preapproved_matches_only_the_whitelisted_session_and_tool() {
+        let allows = Arc::new(Mutex::new(HashSet::new()));
+        allows
+            .lock()
+            .await
+            .insert(("s1".to_string(), "run_request".to_string()));
+        let approver = UiApprover {
+            turn_id: "t1".into(),
+            session_id: "s1".into(),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allows: allows.clone(),
+        };
+        let call = |name: &str| orbit_ai::ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: serde_json::json!({}),
+        };
+        assert!(approver.preapproved(&call("run_request"), orbit_ai::ToolKind::Execute));
+        assert!(
+            !approver.preapproved(&call("run_load_test"), orbit_ai::ToolKind::Execute),
+            "a different tool must still ask"
+        );
+        let other_session = UiApprover {
+            turn_id: "t2".into(),
+            session_id: "s2".into(),
+            approvals: Arc::new(Mutex::new(HashMap::new())),
+            session_allows: allows.clone(),
+        };
+        assert!(
+            !other_session.preapproved(&call("run_request"), orbit_ai::ToolKind::Execute),
+            "the whitelist must not leak into another session"
+        );
+    }
+
+    /// Retry / edit-resend truncates from the given index; a stale index is rejected instead of wiping history.
+    #[test]
+    fn rewind_session_truncates_and_rejects_out_of_range() {
+        let mut session = AiSession::new(Some("ws".into()));
+        session.messages = vec![
+            orbit_ai::ChatMessage::user("first"),
+            orbit_ai::ChatMessage::assistant("answer"),
+            orbit_ai::ChatMessage::user("second"),
+        ];
+        rewind_session(&mut session, 2).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[1].text, "answer");
+        let err = rewind_session(&mut session, 9).unwrap_err();
+        assert!(err.contains("only 2 message"), "{err}");
+        assert_eq!(
+            session.messages.len(),
+            2,
+            "a rejected rewind must not change history"
+        );
     }
 
     #[test]

@@ -171,12 +171,15 @@ export async function aiApproveTool(
   callId: string,
   allow: boolean,
   note?: string,
+  remember?: boolean,
 ): Promise<boolean> {
   ensureDesktop();
   return tauriInvoke<boolean>("ai_approve_tool", {
     callId,
     allow,
     note: note ?? null,
+    // "Always allow for this session": the backend whitelists (session, tool) and skips the prompt next time
+    remember: remember ?? false,
   });
 }
 

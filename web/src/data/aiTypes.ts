@@ -344,6 +344,11 @@ export interface AiStartTurnRequest {
   mode: AiMode;
   model?: string | null;
   providerId?: string | null;
+  /**
+   * Retry / edit-resend: drop the session's messages from this index on before appending `text`.
+   * Omitted = keep the conversation as-is.
+   */
+  rewindTo?: number | null;
 }
 
 /** Start result */

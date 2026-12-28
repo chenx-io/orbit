@@ -26,7 +26,7 @@ use crate::event::{AiEvent, EventSink, ToolStatus};
 use crate::message::{ChatMessage, ProviderDelta, StopReason, ToolCall, Usage};
 use crate::mode::AiMode;
 use crate::provider::{Provider, TurnRequest};
-use crate::session::trim_history;
+use crate::session::trim_history_detailed;
 use crate::tools::catalog::kind_of;
 use crate::tools::validate::clip_text;
 use crate::tools::{ToolHost, ToolKind, ToolSpec};
@@ -68,6 +68,14 @@ pub trait Approver: Send + Sync {
         kind: ToolKind,
         cancel: &CancellationToken,
     ) -> Approval;
+
+    /// Whether this call is already pre-approved for this session ("always allow" chosen earlier).
+    ///
+    /// When true the agent skips the pending-approval event and the [`Approver::request`] round-trip entirely, so the UI
+    /// never flashes a confirmation card for a tool the user already whitelisted.
+    fn preapproved(&self, _call: &ToolCall, _kind: ToolKind) -> bool {
+        false
+    }
 }
 
 /// Auto-approve (only for tests and "no UI" scenarios; never for production paths that execute tools).
@@ -207,9 +215,22 @@ impl Agent {
 
             // Re-trim to the budget on every round: trimming once at the start would only bound the first request, and a
             // long tool chain (each result up to `max_tool_output_chars`) could blow far past the budget by the last round.
-            let window = trim_history(&history, req.context_budget);
-            let (streamed, text, reasoning) =
-                self.stream_round(&req, &window, &tools, &cancel).await;
+            let (window, dropped) = trim_history_detailed(&history, req.context_budget);
+            // Tell the model when older messages fell out of the window: otherwise it silently "forgets" earlier tool
+            // results and answers from memory (e.g. inventing ids that were listed ten messages ago). Appended to the
+            // system prompt rather than inserted as a message so the user/assistant/tool alternation stays valid.
+            let note = (dropped > 0).then(|| {
+                format!(
+                    "{}\n\n[Context note: {dropped} earlier message(s) of this session exceeded the context budget and were \
+                     omitted from this request. If you need their ids, indices or contents again, re-read them with the \
+                     matching read tool (get_request / list_* / get_report) instead of guessing from memory.]",
+                    req.system
+                )
+            });
+            let system = note.as_deref().unwrap_or(&req.system);
+            let (streamed, text, reasoning) = self
+                .stream_round(&req, system, &window, &tools, &cancel)
+                .await;
 
             let turn_end = match streamed {
                 Ok(end) => end,
@@ -329,8 +350,19 @@ impl Agent {
                 // Only execution tools need confirmation: in Agent mode writes go straight to the store (revertible),
                 // whereas execution has irreversible effects on external systems.
                 if kind.always_confirms() {
-                    self.emit_tool(&req.turn_id, &call, kind, ToolStatus::PendingApproval, None);
-                    let decision = self.approver.request(&call, kind, &cancel).await;
+                    let preapproved = self.approver.preapproved(&call, kind);
+                    let decision = if preapproved {
+                        Approval::allow()
+                    } else {
+                        self.emit_tool(
+                            &req.turn_id,
+                            &call,
+                            kind,
+                            ToolStatus::PendingApproval,
+                            None,
+                        );
+                        self.approver.request(&call, kind, &cancel).await
+                    };
                     if !decision.allow {
                         let note = decision
                             .note
@@ -471,6 +503,7 @@ impl Agent {
     async fn stream_round(
         &self,
         req: &AgentRunRequest,
+        system: &str,
         window: &[ChatMessage],
         tools: &[ToolSpec],
         cancel: &CancellationToken,
@@ -515,7 +548,7 @@ impl Agent {
 
             let turn_req = TurnRequest {
                 model: &req.model,
-                system: &req.system,
+                system,
                 messages: window,
                 tools,
                 max_tokens: req.max_tokens,
@@ -622,6 +655,8 @@ mod tests {
         message_counts: Arc<Mutex<Vec<usize>>>,
         /// Tool names carried by each round's request (asserts whether mode filtering takes effect).
         tools_seen: Arc<Mutex<Vec<Vec<String>>>>,
+        /// System prompt carried by each round's request (asserts the context note on trimming).
+        systems: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeProvider {
@@ -630,7 +665,13 @@ mod tests {
                 rounds: Mutex::new(rounds.into_iter().collect()),
                 message_counts: Arc::new(Mutex::new(vec![])),
                 tools_seen: Arc::new(Mutex::new(vec![])),
+                systems: Arc::new(Mutex::new(vec![])),
             }
+        }
+
+        /// External handle: read the system prompt of each round.
+        fn systems_handle(&self) -> Arc<Mutex<Vec<String>>> {
+            self.systems.clone()
         }
 
         /// External handle: read the history message count of each round.
@@ -663,6 +704,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(req.tools.iter().map(|t| t.name.clone()).collect());
+            self.systems.lock().unwrap().push(req.system.to_string());
             let (text, calls) = self
                 .rounds
                 .lock()
@@ -1487,6 +1529,127 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// "Always allow for this session": an execution tool the user pre-approved runs without a pending-approval event
+    /// and without asking the approver again.
+    #[tokio::test]
+    async fn preapproved_tool_skips_the_approval_prompt() {
+        struct PreapprovedApprover {
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl Approver for PreapprovedApprover {
+            async fn request(&self, _: &ToolCall, _: ToolKind, _: &CancellationToken) -> Approval {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Approval::deny("must not be asked")
+            }
+            fn preapproved(&self, call: &ToolCall, _: ToolKind) -> bool {
+                call.name == "run_request"
+            }
+        }
+        let provider = FakeProvider::new(vec![
+            (
+                String::new(),
+                vec![call("c1", "run_request", json!({"requestId":"r1"}))],
+            ),
+            ("done".to_string(), vec![]),
+        ]);
+        let approver = Arc::new(PreapprovedApprover {
+            calls: AtomicUsize::new(0),
+        });
+        let bus = EventBus::new();
+        let host = Arc::new(RecordingHost::default());
+        let a = agent(provider, host.clone(), approver.clone(), bus.clone());
+        let outcome = a
+            .run(
+                base_req(vec![ChatMessage::user("run it")], AiMode::Agent),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(outcome.error.is_none());
+        assert_eq!(approver.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            host.calls.lock().unwrap().len(),
+            1,
+            "a pre-approved execution tool must still run"
+        );
+        let events = bus.drain();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AiEvent::ToolCall {
+                    status: ToolStatus::PendingApproval,
+                    ..
+                }
+            )),
+            "no confirmation card may flash for a pre-approved tool"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AiEvent::ToolCall {
+                status: ToolStatus::Completed,
+                ..
+            }
+        )));
+    }
+
+    /// When history is trimmed, the model is told how many earlier messages were dropped (so it re-reads data with
+    /// tools instead of answering from a memory that no longer contains the ids).
+    #[tokio::test]
+    async fn trimmed_history_appends_a_context_note_to_the_system_prompt() {
+        let provider = FakeProvider::new(vec![("done".to_string(), vec![])]);
+        let systems = provider.systems_handle();
+        let host = Arc::new(RecordingHost::default());
+        let a = Agent::new(
+            Box::new(provider),
+            host,
+            Arc::new(AutoApprover),
+            EventBus::new().sink(None),
+            AgentLimits::default(),
+        );
+        let msgs = vec![
+            ChatMessage::user("a".repeat(300)),
+            ChatMessage::assistant("b".repeat(300)),
+            ChatMessage::user("latest question"),
+        ];
+        let mut req = base_req(msgs, AiMode::Ask);
+        req.context_budget = 60;
+        a.run(req, CancellationToken::new()).await;
+        let systems = systems.lock().unwrap();
+        assert_eq!(systems.len(), 1);
+        assert!(systems[0].contains("Context note"), "{}", systems[0]);
+        assert!(
+            systems[0].contains("2 earlier message(s)"),
+            "must carry the dropped count: {}",
+            systems[0]
+        );
+        assert!(
+            systems[0].starts_with("sys"),
+            "the original system prompt must stay: {}",
+            systems[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_context_note_when_nothing_was_trimmed() {
+        let provider = FakeProvider::new(vec![("done".to_string(), vec![])]);
+        let systems = provider.systems_handle();
+        let host = Arc::new(RecordingHost::default());
+        let a = Agent::new(
+            Box::new(provider),
+            host,
+            Arc::new(AutoApprover),
+            EventBus::new().sink(None),
+            AgentLimits::default(),
+        );
+        a.run(
+            base_req(vec![ChatMessage::user("hi")], AiMode::Ask),
+            CancellationToken::new(),
+        )
+        .await;
+        let systems = systems.lock().unwrap();
+        assert_eq!(systems[0], "sys");
     }
 
     #[tokio::test]

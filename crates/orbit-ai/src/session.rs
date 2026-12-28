@@ -15,7 +15,11 @@ use crate::mode::AiMode;
 use crate::plan::PlanArtifact;
 
 /// Context budget: total character cap for history messages (about 8k~16k tokens, estimated at 2 chars/token).
-pub const DEFAULT_CONTEXT_BUDGET: usize = 32_000;
+/// Character budget for the history sent to the model (~2 chars per token, so about 32k tokens).
+///
+/// Tool results can be up to 12k characters each (a full request JSON with its actions), so the earlier 32k budget
+/// was spent by two or three tool calls and the rest of the conversation was dropped almost immediately.
+pub const DEFAULT_CONTEXT_BUDGET: usize = 64_000;
 
 /// Session summary (for listings, avoids reading all messages into memory).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,8 +278,16 @@ pub fn context_usage(messages: &[ChatMessage], budget: usize) -> ContextUsage {
 /// Rule: accumulate from the newest message backwards until the budget is exceeded; then **move the start forward** to the nearest clean boundary
 /// (must not begin with a Tool message or an Assistant message carrying tool_calls, or the Provider rejects it).
 pub fn trim_history(messages: &[ChatMessage], budget: usize) -> Vec<ChatMessage> {
+    trim_history_detailed(messages, budget).0
+}
+
+/// Same as [`trim_history`], plus how many leading messages were dropped.
+///
+/// The count lets the agent tell the model that earlier context was omitted (so it re-reads data with tools instead of
+/// answering from a stale or missing memory), and keeps the UI's trimmed indicator in sync with what is really sent.
+pub fn trim_history_detailed(messages: &[ChatMessage], budget: usize) -> (Vec<ChatMessage>, usize) {
     if messages.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let mut used = 0usize;
     let mut start = messages.len();
@@ -297,7 +309,7 @@ pub fn trim_history(messages: &[ChatMessage], budget: usize) -> Vec<ChatMessage>
             break;
         }
     }
-    messages[start..].to_vec()
+    (messages[start..].to_vec(), start)
 }
 
 #[cfg(test)]
@@ -410,6 +422,23 @@ mod tests {
         let kept = trim_history(&msgs, 350);
         assert!(kept.len() < 10);
         assert!(kept.last().unwrap().text.starts_with("msg9"));
+    }
+
+    /// The detailed variant reports how many leading messages were dropped (feeds the context note to the model and
+    /// must agree with `trimmed()` in `context_usage`).
+    #[test]
+    fn trim_history_detailed_reports_dropped_count() {
+        let msgs: Vec<ChatMessage> = (0..10)
+            .map(|i| ChatMessage::user(format!("msg{i}{}", "x".repeat(100))))
+            .collect();
+        let (kept, dropped) = trim_history_detailed(&msgs, 350);
+        assert!(dropped > 0, "a tight budget must drop something");
+        assert_eq!(kept.len() + dropped, msgs.len());
+        assert_eq!(kept.last().unwrap().text, msgs.last().unwrap().text);
+        let (all, none) = trim_history_detailed(&msgs, 100_000);
+        assert_eq!(none, 0);
+        assert_eq!(all.len(), msgs.len());
+        assert_eq!(trim_history(&msgs, 350).len(), kept.len());
     }
 
     #[test]

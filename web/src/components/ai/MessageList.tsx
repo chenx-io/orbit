@@ -3,8 +3,16 @@
 //
 // Assistant prose is Markdown-rendered; user input and tool results stay plain text (the former is the user's own words and
 // the latter is high-fidelity content such as JSON, where Markdown would just swallow symbols like `*` and `_`).
-import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Loader2, Wrench } from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  ArrowDown,
+  Check,
+  Copy,
+  Loader2,
+  Pencil,
+  RotateCcw,
+  Wrench,
+} from "lucide-react";
 import type {
   AiMessage,
   AiProposal,
@@ -20,14 +28,59 @@ import { Markdown } from "./Markdown";
 /** How many pixels from the bottom still counts as "at the bottom" (below it the view auto-follows). */
 const NEAR_BOTTOM_PX = 48;
 
-function UserBubble({ text }: { text: string }) {
+/** Small icon action revealed on hover of a message row (copy / edit / regenerate). */
+function IconAction({
+  title,
+  onClick,
+  children,
+}: {
+  title: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
-    <div className="flex justify-end">
-      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-md bg-primary px-2.5 py-1.5 text-xs text-primary-foreground">
-        {text}
-      </div>
-    </div>
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      className="cursor-pointer rounded p-0.5 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100"
+    >
+      {children}
+    </button>
   );
+}
+
+/** Copy the whole plain-text body of one message (code blocks already have their own copy button). */
+function CopyButton({ text }: { text: string }) {
+  const { t } = useT();
+  const [copied, setCopied] = useState(false);
+  return (
+    <IconAction
+      title={copied ? t("ai.message.copied") : t("ai.message.copy")}
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1200);
+        });
+      }}
+    >
+      {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+    </IconAction>
+  );
+}
+
+/** Index + text of the closest user message before `before` (the anchor of "regenerate"). */
+function lastUserBefore(
+  messages: AiMessage[],
+  before: number,
+): { index: number; text: string } | null {
+  for (let j = before - 1; j >= 0; j -= 1) {
+    if (messages[j].role === "user") {
+      return { index: j, text: messages[j].text };
+    }
+  }
+  return null;
 }
 
 function AssistantText({ text }: { text: string }) {
@@ -74,8 +127,13 @@ export interface MessageListProps {
   onRevertProposal: (proposalId: string) => void;
   /** Revert every change applied in one turn */
   onRevertTurn: (turnId: string) => void;
-  /** Authorization decisions on tool cards (only execution-type tools use them) */
-  onDecide: (callId: string, allow: boolean) => void;
+  /** Authorization decisions on tool cards (only execution-type tools use them); `remember` = always allow this session */
+  onDecide: (callId: string, allow: boolean, remember?: boolean) => void;
+  /**
+   * Drop the messages from `index` on and resend `text` (edit a user message / regenerate an answer).
+   * The backend truncates the stored session to the same index before appending the new message.
+   */
+  onRewind: (index: number, text: string) => void;
 }
 
 export function MessageList({
@@ -90,10 +148,26 @@ export function MessageList({
   onRevertProposal,
   onRevertTurn,
   onDecide,
+  onRewind,
 }: MessageListProps) {
   const { t, format } = useT();
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
+  /** Inline editor for a user message: index being edited + its draft text */
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+
+  // Drop a stale editor when switching sessions or once a turn starts
+  useEffect(() => {
+    setEditingIndex(null);
+  }, [session?.id, streaming]);
+
+  const submitEdit = (index: number) => {
+    const next = editText.trim();
+    if (!next || streaming) return;
+    setEditingIndex(null);
+    onRewind(index, next);
+  };
 
   const messages = session?.messages ?? [];
   const lastMsg = messages[messages.length - 1];
@@ -129,10 +203,75 @@ export function MessageList({
       >
         {messages.map((m, i) => {
           if (m.role === "system") return null;
-          if (m.role === "user") return <UserBubble key={i} text={m.text} />;
+          if (m.role === "user") {
+            if (editingIndex === i) {
+              return (
+                <div key={i} className="flex flex-col gap-1">
+                  <textarea
+                    autoFocus
+                    value={editText}
+                    onChange={(e) => setEditText(e.target.value)}
+                    rows={Math.min(6, Math.max(2, editText.split("\n").length))}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        submitEdit(i);
+                      }
+                      if (e.key === "Escape") setEditingIndex(null);
+                    }}
+                    className="w-full resize-none rounded-md border border-input bg-transparent px-2 py-1.5 text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  />
+                  <div className="flex items-center gap-1">
+                    <span className="mr-auto text-[11px] text-muted-foreground">
+                      {t("ai.message.editHint")}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingIndex(null)}
+                      className="cursor-pointer rounded border border-border px-2 py-0.5 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      {t("common.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!editText.trim() || streaming}
+                      onClick={() => submitEdit(i)}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded bg-primary px-2 py-0.5 text-xs text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Check className="h-3 w-3" />
+                      {t("ai.message.resend")}
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <div
+                key={i}
+                className="group flex items-center justify-end gap-1"
+              >
+                {!streaming && (
+                  <>
+                    <IconAction
+                      title={t("ai.message.edit")}
+                      onClick={() => {
+                        setEditingIndex(i);
+                        setEditText(m.text);
+                      }}
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </IconAction>
+                    <CopyButton text={m.text} />
+                  </>
+                )}
+                <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-md bg-primary px-2.5 py-1.5 text-xs text-primary-foreground">
+                  {m.text}
+                </div>
+              </div>
+            );
+          }
           if (m.role === "tool") return <HistoryToolRow key={i} message={m} />;
           return (
-            <div key={i} className="space-y-1.5">
+            <div key={i} className="group space-y-1.5">
               {m.reasoning && (
                 <details className="rounded-md border border-border bg-muted/30 px-2.5 py-1.5">
                   <summary className="cursor-pointer text-xs text-muted-foreground">
@@ -144,6 +283,25 @@ export function MessageList({
                 </details>
               )}
               {m.text && <AssistantText text={m.text} />}
+              {m.text && (
+                <div className="flex items-center gap-1 pl-0.5">
+                  <CopyButton text={m.text} />
+                  {!streaming &&
+                    (() => {
+                      const prevUser = lastUserBefore(messages, i);
+                      return prevUser ? (
+                        <IconAction
+                          title={t("ai.message.retry")}
+                          onClick={() =>
+                            onRewind(prevUser.index, prevUser.text)
+                          }
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                        </IconAction>
+                      ) : null;
+                    })()}
+                </div>
+              )}
               {/* Tool calls in history: collapsed into one row (tool name · entity name), expanding on demand shows the argument JSON.
                   This used to be a **permanent JSON block** — create-request / load-test arguments are large and filled the conversation within a few turns,
                   while what users need in the conversation is "what was done", not the raw arguments. */}
@@ -195,7 +353,7 @@ export function MessageList({
             card={card}
             onDecide={
               card.status === "pendingApproval"
-                ? (allow) => onDecide(card.callId, allow)
+                ? (allow, remember) => onDecide(card.callId, allow, remember)
                 : undefined
             }
           />
