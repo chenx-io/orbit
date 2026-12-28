@@ -114,10 +114,6 @@ export function AiDrawerHeader({
                 <Pencil className="h-3.5 w-3.5" />
                 {t("ai.session.rename")}
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={onNewSession}>
-                <MessageSquarePlus className="h-3.5 w-3.5" />
-                {t("ai.session.new")}
-              </DropdownMenuItem>
               {activeSessionId && (
                 <DropdownMenuItem
                   variant="destructive"
@@ -134,10 +130,22 @@ export function AiDrawerHeader({
         {/* Only the settings entry is kept: close with the AI button in the top toolbar (or Ctrl/Cmd+L) —
             a second close button inside the drawer would duplicate the entry point and eat into the title area */}
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {/* New chat is a standalone entry next to settings instead of an item inside the session menu:
+              it is the most frequent action and should take one click, not two. */}
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            title={t("ai.session.new")}
+            aria-label={t("ai.session.new")}
+            onClick={onNewSession}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+          </Button>
           <Button
             size="icon-sm"
             variant="ghost"
             title={t("ai.settings.title")}
+            aria-label={t("ai.settings.title")}
             onClick={onOpenSettings}
           >
             <Settings2 className="h-3.5 w-3.5" />
