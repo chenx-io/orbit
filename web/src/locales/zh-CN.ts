@@ -1070,6 +1070,10 @@ const zh: Record<string, string> = {
   "ai.session.delete": "删除会话",
   "ai.context.selection": "当前：{0}",
   "ai.context.clear": "移除该上下文",
+  "ai.context.tooltip":
+    "本轮发送 {0}/{1} 条消息 · 约 {2} / {3} token（估算：2 字符≈1 token）",
+  "ai.context.trimmed": "历史已按预算裁剪",
+  "ai.context.lastTurn": "上一轮实际 ↑{0} ↓{1}",
   "ai.inputPlaceholder":
     "描述你的需求，或输入 @ 引用集合 / 接口 / 用例 / 外部定义文件",
   "ai.enterHint": "Enter 发送 · Shift+Enter 换行",
@@ -1115,7 +1119,9 @@ const zh: Record<string, string> = {
   "ai.action.createScenarioFolder": "新建用例目录",
   "ai.action.updateScenario": "修改用例",
   "ai.action.createSuite": "新建测试套件",
+  "ai.action.updateSuite": "修改测试套件",
   "ai.action.createDataSet": "新建数据集",
+  "ai.action.updateDataSet": "修改数据集",
   "ai.action.saveActionTemplate": "保存脚本库项",
   "ai.action.deleteActionTemplate": "删除脚本库项",
 
@@ -1150,9 +1156,12 @@ const zh: Record<string, string> = {
   "ai.tool.create_scenario": "新建用例",
   "ai.tool.update_scenario": "修改用例",
   "ai.tool.create_suite": "新建测试套件",
+  "ai.tool.update_suite": "修改测试套件",
   "ai.tool.create_data_set": "新建数据集",
+  "ai.tool.update_data_set": "修改数据集",
   "ai.tool.run_request": "运行接口",
   "ai.tool.run_scenario": "运行用例",
+  "ai.tool.run_suite": "运行测试套件",
   "ai.tool.run_load_test": "运行压测",
 
   "ai.settings.title": "AI 设置",

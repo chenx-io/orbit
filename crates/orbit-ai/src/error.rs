@@ -74,9 +74,22 @@ impl AiError {
         }
     }
 
-    /// Whether the error is retryable (transport failures are; auth/validation failures are not).
+    /// Whether the error is retryable *before any output was produced* (transport failures and transient
+    /// upstream statuses such as rate limiting / gateway errors are; auth / 4xx / validation failures are not).
     pub fn retryable(&self) -> bool {
-        matches!(self, AiError::Transport(_))
+        match self {
+            AiError::Transport(_) => true,
+            // 408 timeout / 409 conflict / 425 too early / 429 rate limit / 5xx gateway errors (529 = Anthropic overloaded)
+            AiError::Provider { status, .. } => {
+                matches!(*status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is the "user cancelled" signal.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, AiError::Cancelled)
     }
 }
 

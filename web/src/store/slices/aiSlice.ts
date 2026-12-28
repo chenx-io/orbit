@@ -12,6 +12,7 @@
 import type { StateCreator } from "zustand";
 import type {
   AiContextSummary,
+  AiContextUsage,
   AiCredentialInput,
   AiCredentialView,
   AiEvent,
@@ -26,12 +27,14 @@ import type {
   AiSessionSummary,
   AiTestConnectionResult,
   AiToolCard,
+  AiUsage,
 } from "@/data/aiTypes";
 import { DEFAULT_AI_PREFS } from "@/data/aiTypes";
 import {
   aiApproveTool,
   aiAbortTurn,
   aiConfigGet,
+  aiContextUsage,
   aiCredentialList,
   aiCredentialRemove,
   aiCredentialSave,
@@ -129,6 +132,14 @@ export interface AiSlice {
   aiTurnId: string | null;
   aiStreaming: boolean;
   aiSubmitting: boolean;
+  /**
+   * Turns started in this run that have not finished yet: sessionId → turnId (**runtime only, never persisted**).
+   *
+   * The event stream is a single bus shared by every session, and switching sessions does not stop a running turn:
+   * this table is what lets `handleEvents` route an event to its owning session (only the viewed session's turn
+   * touches the visible stream) and lets switching back re-bind the "stop" button to the still-running turn.
+   */
+  aiActiveTurns: Record<string, string>;
   /** Streaming body of the current turn (cleared when it ends, after which session messages are rendered) */
   aiStreamText: string;
   /** Reasoning chain of the current turn */
@@ -141,6 +152,12 @@ export interface AiSlice {
   /** Most recently produced plan (Plan mode; the one persisted in the session is authoritative) */
   aiPlan: AiPlanArtifact | null;
   aiError: string | null;
+  /** Context usage of the viewed session (composer indicator; same trim function the agent uses) */
+  aiUsage: AiContextUsage | null;
+  /** Real token usage reported by the model for the most recent completed turn (indicator tooltip) */
+  aiLastUsage: AiUsage | null;
+  /** Refresh `aiUsage` from the backend for the viewed session */
+  aiRefreshUsage: () => Promise<void>;
   /** Switch the work mode (Ask / Agent / Plan), writing back to both the session and the preferences */
   aiSetMode: (mode: AiMode) => Promise<void>;
   /** "Start implementing": switch to Agent mode and continue from the confirmed plan */
@@ -254,6 +271,10 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
     set({ aiSessionLoading: true, aiError: null });
     try {
       const session = await aiSessionLoad(id);
+      // A turn may still be running for this session (started before switching away): re-bind the streaming view to it,
+      // so the composer offers "stop" again and its events land on this session. Output streamed while away is not
+      // replayed here — `finishTurn` reloads the persisted messages as soon as the turn ends.
+      const runningTurnId = get().aiActiveTurns[id] ?? null;
       // The plan travels with the session: reopening an old session still shows the previously confirmed plan
       set({
         aiSession: session,
@@ -264,7 +285,11 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
         aiPlan: session.plan ?? null,
         aiStreamText: "",
         aiStreamReasoning: "",
+        aiLastUsage: session.lastUsage ?? null,
+        aiTurnId: runningTurnId,
+        aiStreaming: runningTurnId !== null,
       });
+      await get().aiRefreshUsage();
     } catch (e) {
       set({ aiError: toMessage(e) });
     } finally {
@@ -282,6 +307,12 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
       aiAppliedProposals: [],
       aiPlan: null,
       aiError: null,
+      aiUsage: null,
+      aiLastUsage: null,
+      // Unbind the streaming view from any running turn: it keeps running in the background for its own session,
+      // and its events must no longer be rendered into this empty new chat.
+      aiTurnId: null,
+      aiStreaming: false,
       // The user explicitly wants a new session: no auto-jump back to an old one for the rest of this run
       aiAutoRestoreDone: true,
     }),
@@ -299,6 +330,17 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
   },
   aiDeleteSession: async (id) => {
     try {
+      // A turn still running for this session would save its messages back to disk after the delete: stop it first
+      const activeTurnId = get().aiActiveTurns[id];
+      if (activeTurnId) {
+        await aiAbortTurn(activeTurnId).catch(() => undefined);
+        const activeTurns = withoutTurn(get().aiActiveTurns, activeTurnId);
+        set(
+          get().aiTurnId === activeTurnId
+            ? { aiActiveTurns: activeTurns, aiTurnId: null, aiStreaming: false }
+            : { aiActiveTurns: activeTurns },
+        );
+      }
       await aiSessionDelete(id);
       if (get().aiSession?.id === id) get().aiNewSession();
       await get().aiLoadSessions();
@@ -324,6 +366,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
   aiTurnId: null,
   aiStreaming: false,
   aiSubmitting: false,
+  aiActiveTurns: {},
   aiStreamText: "",
   aiStreamReasoning: "",
   aiToolCards: [],
@@ -331,6 +374,18 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
   aiAppliedProposals: [],
   aiPlan: null,
   aiError: null,
+  aiUsage: null,
+  aiLastUsage: null,
+
+  aiRefreshUsage: async () => {
+    if (!isTauri()) return;
+    try {
+      set({ aiUsage: await aiContextUsage(get().aiSession?.id ?? "") });
+    } catch (e) {
+      // The indicator is auxiliary: a failed read is logged, not surfaced as a chat error
+      console.error("[ai] failed to read context usage", e);
+    }
+  },
 
   aiAddReference: (reference) =>
     set((s) => {
@@ -396,7 +451,8 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
 
   aiSend: async (text) => {
     const trimmed = text.trim();
-    if (!trimmed || get().aiSubmitting) return;
+    // Streaming belongs to the viewed session: sending again while it runs would hit the backend's one-turn-per-session guard
+    if (!trimmed || get().aiSubmitting || get().aiStreaming) return;
     if (!isTauri()) {
       set({ aiError: t("ai.error.desktopOnly") });
       return;
@@ -426,7 +482,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
         context: buildContext(get()),
         // The session's mode wins; new sessions use the default from the preferences
         mode: session?.mode ?? get().aiPrefs.mode,
-        model: session?.model ?? null,
+        model: session?.model ?? (get().aiPrefs.model || null),
         providerId: get().aiPrefs.providerId ?? null,
       });
       // Optimistically show the user message (the session is persisted by Rust and reloaded when the turn ends)
@@ -434,6 +490,7 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
       set({
         aiTurnId: res.turnId,
         aiStreaming: true,
+        aiActiveTurns: { ...get().aiActiveTurns, [res.sessionId]: res.turnId },
         aiSession: current
           ? {
               ...current,
@@ -453,6 +510,8 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
               updatedAt: Date.now(),
             },
       });
+      // Rust has persisted the user message: refresh the usage indicator right away
+      void get().aiRefreshUsage();
     } catch (e) {
       set({ aiError: toMessage(e), aiStreaming: false });
     } finally {
@@ -496,54 +555,106 @@ export const createAiSlice: StateCreator<AppState, [], [], AiSlice> = (
 
 // ─── Event handling ───────────────────────────────────────────
 
+/**
+ * Whether `turnId` is the turn of the session currently on screen.
+ *
+ * The event bus is shared by every session, and a turn keeps running after the user switches away: only events of the
+ * viewed session's own turn may touch the visible stream, tool cards, plan or error banner.
+ */
+function isViewedTurn(state: AppState, turnId: string): boolean {
+  const sessionId = state.aiSession?.id;
+  return sessionId !== undefined && state.aiActiveTurns[sessionId] === turnId;
+}
+
+/** Copy of the active-turn table without entries pointing at `turnId`. */
+function withoutTurn(
+  activeTurns: Record<string, string>,
+  turnId: string,
+): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [sessionId, id] of Object.entries(activeTurns)) {
+    if (id !== turnId) next[sessionId] = id;
+  }
+  return next;
+}
+
 function handleEvents(
   set: (partial: Partial<AppState>) => void,
   get: () => AppState,
   events: AiEvent[],
 ): void {
   let needReloadData = false;
+  let needReloadSessions = false;
   for (const ev of events) {
     switch (ev.type) {
-      case "turnStarted":
-        set({ aiStreaming: true });
-        break;
-      case "textDelta":
-        set({ aiStreamText: get().aiStreamText + ev.delta });
-        break;
-      case "reasoningDelta":
-        set({ aiStreamReasoning: get().aiStreamReasoning + ev.delta });
-        break;
-      case "toolCall":
-        set({ aiToolCards: upsertToolCard(get().aiToolCards, ev) });
-        break;
-      case "toolResult":
-        set({ aiToolCards: applyToolResult(get().aiToolCards, ev) });
-        break;
-      case "proposalReady":
-        // Agent-mode writes are already persisted; here we only render the "change replay" (before/after diff)
-        set({
-          aiAppliedProposals: [...get().aiAppliedProposals, ev.proposal],
-        });
-        break;
-      case "planReady":
-        // The plan is persisted with the session; mirror it locally first and defer to session.plan once the turn ends
-        set({ aiPlan: ev.plan });
-        break;
-      case "progress":
-        set({
-          aiSteps: [...get().aiSteps, ev.message].slice(-MAX_STEPS),
-        });
-        break;
       case "dataChanged":
         needReloadData = true;
         break;
+      case "progress":
+        // `progress` carries no turn id: only show it while the viewed session's own turn is streaming
+        if (get().aiStreaming) {
+          set({
+            aiSteps: [...get().aiSteps, ev.message].slice(-MAX_STEPS),
+          });
+        }
+        break;
+      case "turnStarted":
+        if (isViewedTurn(get(), ev.turnId)) set({ aiStreaming: true });
+        break;
+      case "textDelta":
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({ aiStreamText: get().aiStreamText + ev.delta });
+        }
+        break;
+      case "reasoningDelta":
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({ aiStreamReasoning: get().aiStreamReasoning + ev.delta });
+        }
+        break;
+      case "toolCall":
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({ aiToolCards: upsertToolCard(get().aiToolCards, ev) });
+        }
+        break;
+      case "toolResult":
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({ aiToolCards: applyToolResult(get().aiToolCards, ev) });
+        }
+        break;
+      case "proposalReady":
+        // Agent-mode writes are already persisted; here we only render the "change replay" (before/after diff)
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({
+            aiAppliedProposals: [...get().aiAppliedProposals, ev.proposal],
+          });
+        }
+        break;
+      case "planReady":
+        // The plan is persisted with the session; mirror it locally first and defer to session.plan once the turn ends
+        if (isViewedTurn(get(), ev.turnId)) set({ aiPlan: ev.plan });
+        break;
       case "turnFinished": {
-        set({ aiStreaming: false, aiTurnId: null });
-        void finishTurn(get, set);
+        // Every finished turn leaves the active table, whichever session is on screen
+        const activeTurns = withoutTurn(get().aiActiveTurns, ev.turnId);
+        if (isViewedTurn(get(), ev.turnId)) {
+          set({
+            aiStreaming: false,
+            aiTurnId: null,
+            aiActiveTurns: activeTurns,
+            aiLastUsage: ev.usage,
+          });
+          void finishTurn(get, set);
+        } else {
+          // A background turn (the user switched away while it ran): Rust saved its session, so only refresh the list
+          set({ aiActiveTurns: activeTurns });
+          needReloadSessions = true;
+        }
         break;
       }
       case "error":
-        set({ aiError: ev.message, aiStreaming: false });
+        if (!ev.turnId || isViewedTurn(get(), ev.turnId)) {
+          set({ aiError: ev.message, aiStreaming: false });
+        }
         break;
       default:
         break;
@@ -552,6 +663,9 @@ function handleEvents(
   if (needReloadData) {
     // The AI changed authoritative data on the Rust side: re-fetch the snapshot and drop stale references from the local draft cache
     void getPersistenceService()?.reloadFromBackend();
+  }
+  if (needReloadSessions) {
+    void get().aiLoadSessions();
   }
 }
 
@@ -571,8 +685,11 @@ async function finishTurn(
       aiToolCards: [],
       aiSteps: [],
       aiPlan: session.plan ?? get().aiPlan,
+      aiLastUsage: session.lastUsage ?? get().aiLastUsage,
     });
     await get().aiLoadSessions();
+    // The session is on disk now: sync the context usage indicator (bottom of the composer)
+    await get().aiRefreshUsage();
   } catch (e) {
     console.error("[ai] failed to reload the session", e);
   }

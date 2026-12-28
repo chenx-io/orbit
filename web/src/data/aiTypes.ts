@@ -147,9 +147,30 @@ export interface AiSession {
   mode: AiMode;
   /** The most recently produced plan (Plan mode) */
   plan?: AiPlanArtifact | null;
+  /** Token usage reported by the model for the most recent completed turn (absent when the provider does not report it) */
+  lastUsage?: AiUsage | null;
   messages: AiMessage[];
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * Context usage of a session (indicator at the bottom of the composer; tokens are the budget's own
+ * rough estimate of 2 chars ≈ 1 token, computed by the same Rust code that trims history).
+ */
+export interface AiContextUsage {
+  totalMessages: number;
+  sentMessages: number;
+  totalChars: number;
+  sentChars: number;
+  budgetChars: number;
+  sentTokens: number;
+  totalTokens: number;
+  budgetTokens: number;
+  /** Share of the budget sent this round (can exceed 1) */
+  ratio: number;
+  /** Whether history trimming has kicked in */
+  trimmed: boolean;
 }
 
 /** Field diff kind */
@@ -172,7 +193,9 @@ export type AiProposalAction =
   | { type: "createScenario"; folderId?: string | null }
   | { type: "updateScenario"; scenarioId: string }
   | { type: "createSuite" }
+  | { type: "updateSuite"; suiteId: string }
   | { type: "createDataSet" }
+  | { type: "updateDataSet"; dataSetId: string }
   /** Create / update a script library item (omitting `templateId` = create) */
   | { type: "saveActionTemplate"; templateId?: string | null }
   /** Delete a script library item (requests referencing it become dangling references) */

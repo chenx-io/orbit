@@ -54,7 +54,9 @@ enum WriteOp {
     CreateScenario(Scenario),
     UpdateScenario(Scenario),
     CreateSuite(TestSuite),
+    UpdateSuite(TestSuite),
     CreateDataSet(ScenarioDataSet),
+    UpdateDataSet(ScenarioDataSet),
 }
 
 struct Prepared {
@@ -79,6 +81,9 @@ pub struct TauriToolHost {
     pub sessions: SessionStore,
     /// Session id this turn belongs to.
     pub session_id: String,
+    /// Cancellation token of the turn this host serves: long-running execution tools (HTTP request / scenario / suite /
+    /// load test) watch it so pressing "stop" interrupts the real traffic instead of only stopping the UI.
+    pub cancel: CancellationToken,
 }
 
 impl TauriToolHost {
@@ -302,7 +307,26 @@ impl TauriToolHost {
             .iter()
             .map(|f| json!({ "id": f.id, "name": f.name, "parentId": f.parent_id }))
             .collect();
-        json!({ "scenarios": scenarios, "suites": suites, "folders": folders_json })
+        let data_sets: Vec<Value> = self
+            .data
+            .scenario_data_sets_in(&ws)
+            .iter()
+            .map(|d| {
+                json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "columns": d.columns,
+                    "rowCount": d.row_count,
+                    "mode": d.mode,
+                })
+            })
+            .collect();
+        json!({
+            "scenarios": scenarios,
+            "suites": suites,
+            "folders": folders_json,
+            "dataSets": data_sets
+        })
     }
 
     fn history_json(&self, limit: usize) -> Value {
@@ -795,6 +819,45 @@ impl TauriToolHost {
                     op: WriteOp::CreateSuite(entity),
                 }
             }
+            "update_suite" => {
+                let suite_id = vd::require_str(args, "suiteId")?;
+                let patch = args
+                    .get("patch")
+                    .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
+                let existing = self
+                    .data
+                    .scenario_suites_in(&ws)
+                    .into_iter()
+                    .find(|s| s.id == suite_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "suite {suite_id} does not exist: the id must come from a list_scenarios result"
+                            ),
+                        )
+                    })?;
+                let mut merged = serde_json::to_value(&existing)?;
+                vd::merge_patch(&mut merged, patch);
+                merged["id"] = json!(suite_id);
+                let entity = vd::normalize_suite(&merged, &ws)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                Prepared {
+                    scope: "scenario",
+                    title: format!(
+                        "Update test suite: {} ({} scenarios)",
+                        entity.name,
+                        entity.member_ids.len()
+                    ),
+                    target: format!("Test suite {}", existing.name),
+                    action: ProposalAction::UpdateSuite {
+                        suite_id: suite_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: serde_json::to_value(&entity)?,
+                    op: WriteOp::UpdateSuite(entity),
+                }
+            }
             "create_data_set" => {
                 let raw = args
                     .get("dataSet")
@@ -813,6 +876,44 @@ impl TauriToolHost {
                     before: None,
                     after: serde_json::to_value(&entity)?,
                     op: WriteOp::CreateDataSet(entity),
+                }
+            }
+            "update_data_set" => {
+                let data_set_id = vd::require_str(args, "dataSetId")?;
+                let patch = args
+                    .get("patch")
+                    .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
+                let existing = self
+                    .data
+                    .scenario_data_sets_in(&ws)
+                    .into_iter()
+                    .find(|d| d.id == data_set_id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "data set {data_set_id} does not exist: the id must come from a list_scenarios result"
+                            ),
+                        )
+                    })?;
+                let mut merged = serde_json::to_value(&existing)?;
+                vd::merge_patch(&mut merged, patch);
+                merged["id"] = json!(data_set_id);
+                let entity = vd::normalize_data_set(&merged, &ws)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                Prepared {
+                    scope: "scenario",
+                    title: format!(
+                        "Update data set: {} ({} rows)",
+                        entity.name, entity.row_count
+                    ),
+                    target: format!("Data set {}", existing.name),
+                    action: ProposalAction::UpdateDataSet {
+                        data_set_id: data_set_id.clone(),
+                    },
+                    before: Some(serde_json::to_value(&existing)?),
+                    after: serde_json::to_value(&entity)?,
+                    op: WriteOp::UpdateDataSet(entity),
                 }
             }
             _ => return Ok(None),
@@ -885,12 +986,12 @@ impl TauriToolHost {
             WriteOp::CreateScenario(s) | WriteOp::UpdateScenario(s) => {
                 self.data.upsert_scenario(s.clone()).await.map_err(db_err)?
             }
-            WriteOp::CreateSuite(s) => self
+            WriteOp::CreateSuite(s) | WriteOp::UpdateSuite(s) => self
                 .data
                 .upsert_scenario_suite(s.clone())
                 .await
                 .map_err(db_err)?,
-            WriteOp::CreateDataSet(d) => self
+            WriteOp::CreateDataSet(d) | WriteOp::UpdateDataSet(d) => self
                 .data
                 .upsert_scenario_data_set(d.clone())
                 .await
@@ -1006,6 +1107,10 @@ impl TauriToolHost {
             )
             .await
         };
+        // The pipeline reports an aborted run as an ordinary error; for the agent loop it is a cancellation.
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
         Ok(self.summarize_pipeline(&outcome))
     }
 
@@ -1046,7 +1151,18 @@ impl TauriToolHost {
     }
 
     /// Run an automation scenario (via LoadRunner, the same executor as the automation module).
-    async fn run_scenario(&self, scenario_id: &str) -> AiResult<Value> {
+    ///
+    /// `env_override` replaces the scenario's own environment for this run (`run_scenario.environmentId`, and suite runs
+    /// where the suite environment wins). Cancellation (the user pressed "stop") flips the runner's abort flag so the real
+    /// execution stops instead of continuing in the background.
+    async fn run_scenario_with_env(
+        &self,
+        scenario_id: &str,
+        env_override: Option<&str>,
+    ) -> AiResult<Value> {
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let ws = self.ws();
         let scenario = self
             .data
@@ -1059,8 +1175,14 @@ impl TauriToolHost {
                     format!("scenario {scenario_id} does not exist; call list_scenarios first"),
                 )
             })?;
+        // Data-driven scenarios (useDataSet) are expanded row-by-row on the frontend; this direct path runs the steps once
+        // with the environment variables. Surface that as a warning instead of silently pretending the rows ran.
+        let data_driven = scenario.use_data_set.unwrap_or(false) && scenario.data_set_id.is_some();
         let requests: HashMap<String, ApiRequest> = self.data.requests().into_iter().collect();
-        let vars = self.env_vars(scenario.env_id.as_deref());
+        let env_id = env_override
+            .map(str::to_string)
+            .or_else(|| scenario.env_id.clone());
+        let vars = self.env_vars(env_id.as_deref());
         let yaml = ai_plan::build_scenario_plan_yaml(&scenario, &requests, &vars)
             .map_err(|m| Self::tool_err("run_scenario", m))?;
         let plan = orbit_config::from_str(&yaml)
@@ -1073,22 +1195,115 @@ impl TauriToolHost {
                 bus.push(orbit_ai::AiEvent::Progress { message: msg });
             }
         });
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = watch_cancel(&self.cancel, &abort);
         let runner = orbit_server::load::LoadRunner::new();
         let result = runner
-            .run_plan_with_events_opts(plan, 1, "10s", None, tx, false)
-            .await
-            .map_err(|e| Self::tool_err("run_scenario", e))?;
-        Ok(result)
+            .run_plan_with_events_opts(plan, 1, "10s", Some(abort), tx, false)
+            .await;
+        watcher.abort();
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        let mut value = result.map_err(|e| Self::tool_err("run_scenario", e))?;
+        if data_driven {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "warnings".into(),
+                    json!(["this scenario is data-driven (useDataSet); AI runs execute the steps once and do not expand the CSV rows - run it in the Automation module to cover every row"]),
+                );
+            }
+        }
+        Ok(value)
+    }
+
+    /// Run a test suite: its member scenarios in `memberIds` order, aggregated into one pass/fail summary.
+    async fn run_suite(&self, suite_id: &str, env_override: Option<&str>) -> AiResult<Value> {
+        let ws = self.ws();
+        let suite = self
+            .data
+            .scenario_suites_in(&ws)
+            .into_iter()
+            .find(|s| s.id == suite_id)
+            .ok_or_else(|| {
+                Self::tool_err(
+                    "run_suite",
+                    format!("suite {suite_id} does not exist; call list_scenarios first"),
+                )
+            })?;
+        if suite.member_ids.is_empty() {
+            return Err(Self::tool_err(
+                "run_suite",
+                format!("suite {} has no member scenarios", suite.name),
+            ));
+        }
+        let scenarios = self.data.scenarios_in(&ws);
+        // Environment precedence: explicit argument > suite envId > each scenario's own environment (None here).
+        let env = env_override
+            .map(str::to_string)
+            .or_else(|| suite.env_id.clone());
+        let mut cases: Vec<Value> = Vec::new();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        for member in &suite.member_ids {
+            if self.cancel.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let Some(scenario) = scenarios.iter().find(|s| &s.id == member) else {
+                failed += 1;
+                cases.push(json!({
+                    "scenarioId": member,
+                    "name": "(deleted)",
+                    "ok": false,
+                    "summary": "scenario no longer exists (deleted)",
+                }));
+                continue;
+            };
+            let raw = self.run_scenario_with_env(member, env.as_deref()).await?;
+            let (summary, payload) = summarize_scenario_result(&raw);
+            // Both payload shapes carry `passed` and `total` (aggregate path: `passed = total - failures`), so a scenario
+            // passes exactly when every step/request passed.
+            let ok = payload.get("error").is_none()
+                && payload.get("passed").and_then(|v| v.as_u64())
+                    == payload.get("total").and_then(|v| v.as_u64());
+            if ok {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+            cases.push(json!({
+                "scenarioId": member,
+                "name": scenario.name,
+                "ok": ok,
+                "summary": summary,
+                "result": payload,
+            }));
+        }
+        Ok(json!({
+            "suiteId": suite.id,
+            "name": suite.name,
+            "total": cases.len(),
+            "passed": passed,
+            "failed": failed,
+            "cases": cases,
+        }))
     }
 
     /// Run a load test (bounded: concurrency <= [`MAX_AI_VUS`], duration <= [`MAX_AI_DURATION_SECS`]).
+    ///
+    /// `thresholds` are engine expressions (see [`ai_plan::normalize_thresholds`]); the result reports the applied values
+    /// and whether the requested ones had to be clamped, so the model can tell the user honestly.
     async fn run_load_test(
         &self,
         request_id: &str,
         vus: u32,
         duration_secs: u64,
         ramp_up_secs: u64,
+        thresholds: &[String],
     ) -> AiResult<Value> {
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let request = self.data.request(request_id).ok_or_else(|| {
             Self::tool_err(
                 "run_load_test",
@@ -1101,25 +1316,61 @@ impl TauriToolHost {
                 "load tests currently support HTTP requests only",
             ));
         };
-        let vus = vus.clamp(1, MAX_AI_VUS);
-        let duration = duration_secs.clamp(1, MAX_AI_DURATION_SECS);
-        let ramp = ramp_up_secs.min(duration);
-        let yaml = ai_plan::build_load_plan_yaml(&http, vus, duration, ramp)
-            .map_err(|m| Self::tool_err("run_load_test", m))?;
+        let applied_vus = vus.clamp(1, MAX_AI_VUS);
+        let applied_duration = duration_secs.clamp(1, MAX_AI_DURATION_SECS);
+        let ramp = ramp_up_secs.min(applied_duration);
+        let clamped =
+            applied_vus != vus || applied_duration != duration_secs || ramp != ramp_up_secs;
+        let yaml =
+            ai_plan::build_load_plan_yaml(&http, applied_vus, applied_duration, ramp, thresholds)
+                .map_err(|m| Self::tool_err("run_load_test", m))?;
         let plan = orbit_config::from_str(&yaml)
             .map_err(|e| Self::tool_err("run_load_test", format!("plan parse failed: {e}")))?;
         let runner = orbit_server::load::LoadRunner::new();
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        runner
+        let watcher = watch_cancel(&self.cancel, &abort);
+        let result = runner
             .run_plan(
                 plan,
-                vus,
-                &ai_plan::format_duration_ms(duration * 1000),
+                applied_vus,
+                &ai_plan::format_duration_ms(applied_duration * 1000),
                 Some(abort),
             )
-            .await
-            .map_err(|e| Self::tool_err("run_load_test", e))
+            .await;
+        watcher.abort();
+        if self.cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        let mut value = result.map_err(|e| Self::tool_err("run_load_test", e))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "applied".into(),
+                json!({
+                    "vus": applied_vus,
+                    "durationSec": applied_duration,
+                    "rampUpSec": ramp,
+                    "requestedVus": vus,
+                    "requestedDurationSec": duration_secs,
+                    "requestedRampUpSec": ramp_up_secs,
+                    "clamped": clamped,
+                }),
+            );
+        }
+        Ok(value)
     }
+}
+
+/// Flip `abort` as soon as `cancel` fires, so the load runner's own abort flag stops the real traffic.
+fn watch_cancel(
+    cancel: &CancellationToken,
+    abort: &Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let cancel = cancel.clone();
+    let abort = abort.clone();
+    tokio::spawn(async move {
+        cancel.cancelled().await;
+        abort.store(true, std::sync::atomic::Ordering::SeqCst);
+    })
 }
 
 fn db_err(e: orbit_data::DataError) -> AiError {
@@ -1197,7 +1448,7 @@ pub fn summarize_load_result(value: &Value) -> (String, Value) {
             .unwrap_or("load test failed");
         return (format!("Load test failed: {msg}"), value.clone());
     }
-    let text = format!(
+    let mut text = format!(
         "Load test complete: {} requests, RPS {}, P95 {}ms, P99 {}ms, error rate {}%",
         get("total_requests"),
         get("rps"),
@@ -1205,6 +1456,51 @@ pub fn summarize_load_result(value: &Value) -> (String, Value) {
         get("p99_ms"),
         get("error_rate"),
     );
+    // Threshold gates: report clearly whether they passed, naming any failed condition with its actual value.
+    if let Some(thresholds) = value.get("thresholds").and_then(|t| t.as_array()) {
+        if !thresholds.is_empty() {
+            let failed: Vec<String> = thresholds
+                .iter()
+                .filter(|t| t.get("passed").and_then(|p| p.as_bool()) == Some(false))
+                .map(|t| {
+                    format!(
+                        "{} (actual {})",
+                        t.get("label").and_then(|v| v.as_str()).unwrap_or("?"),
+                        t.get("actual")
+                            .and_then(|v| v.as_f64())
+                            .map(|n| format!("{n:.2}"))
+                            .unwrap_or_else(|| "?".into())
+                    )
+                })
+                .collect();
+            if failed.is_empty() {
+                text.push_str(&format!("; all {} thresholds passed", thresholds.len()));
+            } else {
+                text.push_str(&format!("; thresholds FAILED: {}", failed.join("; ")));
+            }
+        }
+    }
+    // Report clamping honestly: the user asked for X, the product cap applied Y.
+    if let Some(applied) = value.get("applied") {
+        if applied.get("clamped").and_then(|v| v.as_bool()) == Some(true) {
+            let num = |k: &str| {
+                applied
+                    .get(k)
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".into())
+            };
+            text.push_str(&format!(
+                " (requested values were clamped to the product caps: vus {}->{}, durationSec {}->{}, rampUpSec {}->{})",
+                num("requestedVus"),
+                num("vus"),
+                num("requestedDurationSec"),
+                num("durationSec"),
+                num("requestedRampUpSec"),
+                num("rampUpSec"),
+            ));
+        }
+    }
     (text, value.clone())
 }
 
@@ -1279,6 +1575,45 @@ pub fn summarize_scenario_result(value: &Value) -> (String, Value) {
             json!({ "passed": passed, "total": cases.len(), "cases": detail }),
         )
     };
+    // Warnings produced by the host (e.g. a data-driven scenario whose CSV rows were not expanded) travel to both the model
+    // and the UI payload, so the model can relay them instead of claiming every row ran.
+    let warnings: Vec<String> = value
+        .get("warnings")
+        .and_then(|w| w.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if warnings.is_empty() {
+        return (text, payload);
+    }
+    let mut payload = payload;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("warnings".into(), json!(warnings));
+    }
+    (format!("{text} · note: {}", warnings.join("; ")), payload)
+}
+
+/// Summarize a suite run into a model-readable sentence + structured payload.
+pub fn summarize_suite_result(value: &Value) -> (String, Value) {
+    let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let passed = value.get("passed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let failed = value.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let text = if failed == 0 {
+        format!("Suite run complete: all {total} scenarios passed")
+    } else {
+        format!("Suite run complete: {passed}/{total} scenarios passed, {failed} not passed")
+    };
+    let payload = json!({
+        "suiteId": value.get("suiteId"),
+        "name": value.get("name"),
+        "total": total,
+        "passed": passed,
+        "failed": failed,
+        "cases": value.get("cases"),
+    });
     (text, payload)
 }
 
@@ -1427,8 +1762,16 @@ impl ToolHost for TauriToolHost {
                     ));
                 };
                 let payload = self
-                    .run_http_request(&http, env_id.as_deref(), &CancellationToken::new())
-                    .await?;
+                    .run_http_request(&http, env_id.as_deref(), &self.cancel)
+                    .await
+                    .map_err(|err| {
+                        // A user stop while the request is in flight is a cancellation, not "the request failed".
+                        if err.is_cancelled() {
+                            AiError::Cancelled
+                        } else {
+                            err
+                        }
+                    })?;
                 let status = payload.get("status").and_then(|s| s.as_u64());
                 let duration = payload.get("durationMs").and_then(|s| s.as_u64());
                 let failed = payload
@@ -1460,8 +1803,22 @@ impl ToolHost for TauriToolHost {
             }
             "run_scenario" => {
                 let id = vd::require_str(args, "scenarioId")?;
-                let raw = self.run_scenario(&id).await?;
+                let env = vd::opt_str(args, "environmentId");
+                let raw = self.run_scenario_with_env(&id, env.as_deref()).await?;
                 let (summary, payload) = summarize_scenario_result(&raw);
+                Ok(ToolOutcome {
+                    ok: payload.get("error").is_none(),
+                    summary,
+                    payload,
+                    proposal: None,
+                    plan: None,
+                })
+            }
+            "run_suite" => {
+                let id = vd::require_str(args, "suiteId")?;
+                let env = vd::opt_str(args, "environmentId");
+                let raw = self.run_suite(&id, env.as_deref()).await?;
+                let (summary, payload) = summarize_suite_result(&raw);
                 Ok(ToolOutcome {
                     ok: payload.get("error").is_none(),
                     summary,
@@ -1475,7 +1832,11 @@ impl ToolHost for TauriToolHost {
                 let vus = vd::opt_u64(args, "vus").unwrap_or(1) as u32;
                 let duration = vd::opt_u64(args, "durationSec").unwrap_or(10);
                 let ramp = vd::opt_u64(args, "rampUpSec").unwrap_or(0);
-                let raw = self.run_load_test(&id, vus, duration, ramp).await?;
+                let thresholds = ai_plan::normalize_thresholds(args.get("thresholds"))
+                    .map_err(|m| Self::tool_err(name, m))?;
+                let raw = self
+                    .run_load_test(&id, vus, duration, ramp, &thresholds)
+                    .await?;
                 let (summary, payload) = summarize_load_result(&raw);
                 Ok(ToolOutcome {
                     ok: payload.get("error").is_none(),
@@ -1511,5 +1872,80 @@ impl TauriToolHost {
         session.updated_at = jiff::Timestamp::now().as_millisecond();
         self.sessions.save(&session)?;
         Ok(stamped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_summary_names_failed_thresholds_and_clamped_values() {
+        let value = json!({
+            "status": "completed",
+            "summary": { "total_requests": 120, "rps": 12.0, "p95_ms": 820.0, "p99_ms": 990.0, "error_rate": 2.5 },
+            "thresholds": [
+                { "label": "http_req_duration p(95) < 500", "actual": 820.0, "passed": false },
+                { "label": "http_reqs count > 100", "actual": 120.0, "passed": true }
+            ],
+            "applied": {
+                "vus": 100, "durationSec": 120, "rampUpSec": 5,
+                "requestedVus": 500, "requestedDurationSec": 30, "requestedRampUpSec": 5,
+                "clamped": true
+            }
+        });
+        let (text, _payload) = summarize_load_result(&value);
+        // A failed gate must be visible to the model with its actual value, not hidden behind a generic "complete"
+        assert!(text.contains("thresholds FAILED"), "{text}");
+        assert!(text.contains("p(95) < 500 (actual 820.00)"), "{text}");
+        // Only failed conditions are listed by name
+        assert!(!text.contains("count > 100 (actual"), "{text}");
+        // Clamping must be reported honestly: requested 500 -> applied 100
+        assert!(text.contains("vus 500->100"), "{text}");
+        assert!(text.contains("durationSec 30->120"), "{text}");
+    }
+
+    #[test]
+    fn load_summary_reports_all_passed_thresholds_without_clamp_note() {
+        let value = json!({
+            "status": "completed",
+            "summary": { "total_requests": 10, "rps": 1.0, "p95_ms": 20.0, "p99_ms": 30.0, "error_rate": 0.0 },
+            "thresholds": [{ "label": "http_req_duration p(95) < 500", "actual": 20.0, "passed": true }],
+            "applied": { "vus": 5, "durationSec": 10, "rampUpSec": 0, "requestedVus": 5, "requestedDurationSec": 10, "requestedRampUpSec": 0, "clamped": false }
+        });
+        let (text, _) = summarize_load_result(&value);
+        assert!(text.contains("all 1 thresholds passed"), "{text}");
+        assert!(!text.contains("clamped"), "{text}");
+    }
+
+    #[test]
+    fn scenario_summary_carries_data_driven_warning() {
+        let value = json!({
+            "status": "completed",
+            "cases": [{ "name": "login", "status": "passed" }],
+            "warnings": ["steps ran once; CSV rows were not expanded"]
+        });
+        let (text, payload) = summarize_scenario_result(&value);
+        assert!(text.contains("note:"), "{text}");
+        assert!(text.contains("CSV rows"), "{text}");
+        assert_eq!(
+            payload["warnings"][0],
+            "steps ran once; CSV rows were not expanded"
+        );
+        assert_eq!(payload["passed"], 1);
+    }
+
+    #[test]
+    fn suite_summary_counts_failed_scenarios() {
+        let value = json!({
+            "suiteId": "s1", "name": "Smoke", "total": 3, "passed": 2, "failed": 1,
+            "cases": [{ "name": "a", "ok": true }, { "name": "b", "ok": false }]
+        });
+        let (text, payload) = summarize_suite_result(&value);
+        assert_eq!(
+            text,
+            "Suite run complete: 2/3 scenarios passed, 1 not passed"
+        );
+        assert_eq!(payload["failed"], 1);
     }
 }

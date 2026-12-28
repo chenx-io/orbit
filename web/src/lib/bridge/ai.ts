@@ -5,6 +5,7 @@
 // message loop for the webview lock (tauri#9453, already hit twice in this project), so the Rust side writes agent events
 // into a ring buffer and this side pulls every 120ms (the same pattern as the load-test `load_progress`).
 import type {
+  AiContextUsage,
   AiCredentialInput,
   AiCredentialView,
   AiEvent,
@@ -115,6 +116,19 @@ export async function aiSessionSave(session: AiSession): Promise<void> {
 export async function aiSessionDelete(id: string): Promise<boolean> {
   ensureDesktop();
   return tauriInvoke<boolean>("ai_session_delete", { id });
+}
+
+/**
+ * Context usage of a session (composer indicator).
+ *
+ * Computed on the Rust side by the same trim function the agent uses, so the numbers match what is actually sent.
+ * An empty id (unsaved new session) resolves to zeros.
+ */
+export async function aiContextUsage(
+  sessionId: string,
+): Promise<AiContextUsage> {
+  ensureDesktop();
+  return tauriInvoke<AiContextUsage>("ai_context_usage", { sessionId });
 }
 
 /** Start a turn (non-blocking; returns turnId immediately). */

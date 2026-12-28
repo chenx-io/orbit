@@ -87,6 +87,11 @@ pub struct AgentLimits {
     pub max_rounds: usize,
     /// Character cap for a single tool result fed back to the model.
     pub max_tool_output_chars: usize,
+    /// Automatic retries for a model round that failed with a transient error **before producing any output**
+    /// (rate limit / gateway error / dropped connection). `0` disables retries.
+    pub retry_attempts: usize,
+    /// Base delay of the exponential retry backoff (milliseconds); the n-th retry waits `base * 2^(n-1)`.
+    pub retry_base_delay_ms: u64,
 }
 
 impl Default for AgentLimits {
@@ -94,6 +99,8 @@ impl Default for AgentLimits {
         Self {
             max_rounds: 8,
             max_tool_output_chars: 8_000,
+            retry_attempts: 2,
+            retry_base_delay_ms: 800,
         }
     }
 }
@@ -186,61 +193,21 @@ impl Agent {
             .collect();
         let kinds: HashMap<String, ToolKind> =
             tools.iter().map(|t| (t.name.clone(), t.kind)).collect();
-        let mut history = trim_history(&req.messages, req.context_budget);
+        // Kept in full here; the budget is applied **before every model call** (see `window` below) because tool results
+        // appended during this turn keep growing the history between rounds.
+        let mut history: Vec<ChatMessage> = req.messages.clone();
 
-        for round in 0..self.limits.max_rounds.max(1) {
+        'rounds: for round in 0..self.limits.max_rounds.max(1) {
             if cancel.is_cancelled() {
                 outcome.error = Some(AiError::Cancelled);
                 break;
             }
 
-            let (tx, mut rx) = unbounded_channel::<ProviderDelta>();
-            let acc = Arc::new(Mutex::new((String::new(), String::new())));
-            let sink = self.sink.clone();
-            let turn_id = req.turn_id.clone();
-            let consumer = tokio::spawn({
-                let acc = acc.clone();
-                async move {
-                    while let Some(delta) = rx.recv().await {
-                        match delta {
-                            ProviderDelta::Text(t) => {
-                                acc.lock().unwrap_or_else(|e| e.into_inner()).0.push_str(&t);
-                                sink(AiEvent::TextDelta {
-                                    turn_id: turn_id.clone(),
-                                    delta: t,
-                                });
-                            }
-                            ProviderDelta::Reasoning(t) => {
-                                acc.lock().unwrap_or_else(|e| e.into_inner()).1.push_str(&t);
-                                sink(AiEvent::ReasoningDelta {
-                                    turn_id: turn_id.clone(),
-                                    delta: t,
-                                });
-                            }
-                            // Tool-call argument deltas are aggregated inside the Provider; the event layer does not emit per-fragment updates
-                            ProviderDelta::ToolCallDelta { .. } | ProviderDelta::Usage(_) => {}
-                        }
-                    }
-                }
-            });
-
-            let turn_req = TurnRequest {
-                model: &req.model,
-                system: &req.system,
-                messages: &history,
-                tools: &tools,
-                max_tokens: req.max_tokens,
-                temperature: req.temperature,
-            };
-            let streamed = self
-                .provider
-                .stream_turn(turn_req, tx, cancel.clone())
-                .await;
-            let _ = consumer.await;
-            let (text, reasoning) = {
-                let g = acc.lock().unwrap_or_else(|e| e.into_inner());
-                (g.0.clone(), g.1.clone())
-            };
+            // Re-trim to the budget on every round: trimming once at the start would only bound the first request, and a
+            // long tool chain (each result up to `max_tool_output_chars`) could blow far past the budget by the last round.
+            let window = trim_history(&history, req.context_budget);
+            let (streamed, text, reasoning) =
+                self.stream_round(&req, &window, &tools, &cancel).await;
 
             let turn_end = match streamed {
                 Ok(end) => end,
@@ -252,11 +219,13 @@ impl Agent {
                         }
                         outcome.messages.push(partial);
                     }
-                    (self.sink)(AiEvent::Error {
-                        turn_id: Some(req.turn_id.clone()),
-                        message: err.user_message(),
-                        retryable: err.retryable(),
-                    });
+                    if !err.is_cancelled() {
+                        (self.sink)(AiEvent::Error {
+                            turn_id: Some(req.turn_id.clone()),
+                            message: err.user_message(),
+                            retryable: err.retryable(),
+                        });
+                    }
                     outcome.error = Some(err);
                     break;
                 }
@@ -467,6 +436,12 @@ impl Agent {
                         );
                         history.push(m.clone());
                         outcome.messages.push(m);
+                        // A cancelled execution (the user pressed "stop" while a request / scenario / load test was running)
+                        // ends the turn right away instead of feeding the error back to the model for another round.
+                        if err.is_cancelled() {
+                            outcome.error = Some(AiError::Cancelled);
+                            break 'rounds;
+                        }
                     }
                 }
             }
@@ -484,6 +459,104 @@ impl Agent {
             truncated: outcome.truncated,
         });
         outcome
+    }
+
+    /// One model round: streams deltas into the event sink and accumulates the text / reasoning.
+    ///
+    /// Transient failures (rate limit, gateway error, dropped connection) are retried with exponential backoff, but **only
+    /// while nothing has been emitted yet**: once text or reasoning has been streamed to the UI, retrying would duplicate
+    /// the partial answer, so the error is returned to the caller instead.
+    async fn stream_round(
+        &self,
+        req: &AgentRunRequest,
+        window: &[ChatMessage],
+        tools: &[ToolSpec],
+        cancel: &CancellationToken,
+    ) -> (
+        crate::error::AiResult<crate::message::ProviderTurnEnd>,
+        String,
+        String,
+    ) {
+        let attempts = self.limits.retry_attempts.saturating_add(1);
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let (tx, mut rx) = unbounded_channel::<ProviderDelta>();
+            let acc = Arc::new(Mutex::new((String::new(), String::new())));
+            let sink = self.sink.clone();
+            let turn_id = req.turn_id.clone();
+            let consumer = tokio::spawn({
+                let acc = acc.clone();
+                async move {
+                    while let Some(delta) = rx.recv().await {
+                        match delta {
+                            ProviderDelta::Text(t) => {
+                                acc.lock().unwrap_or_else(|e| e.into_inner()).0.push_str(&t);
+                                sink(AiEvent::TextDelta {
+                                    turn_id: turn_id.clone(),
+                                    delta: t,
+                                });
+                            }
+                            ProviderDelta::Reasoning(t) => {
+                                acc.lock().unwrap_or_else(|e| e.into_inner()).1.push_str(&t);
+                                sink(AiEvent::ReasoningDelta {
+                                    turn_id: turn_id.clone(),
+                                    delta: t,
+                                });
+                            }
+                            // Tool-call argument deltas are aggregated inside the Provider; the event layer does not emit per-fragment updates
+                            ProviderDelta::ToolCallDelta { .. } | ProviderDelta::Usage(_) => {}
+                        }
+                    }
+                }
+            });
+
+            let turn_req = TurnRequest {
+                model: &req.model,
+                system: &req.system,
+                messages: window,
+                tools,
+                max_tokens: req.max_tokens,
+                temperature: req.temperature,
+            };
+            let streamed = self
+                .provider
+                .stream_turn(turn_req, tx, cancel.clone())
+                .await;
+            let _ = consumer.await;
+            let (text, reasoning) = {
+                let g = acc.lock().unwrap_or_else(|e| e.into_inner());
+                (g.0.clone(), g.1.clone())
+            };
+
+            match &streamed {
+                Err(err)
+                    if attempt < attempts
+                        && err.retryable()
+                        && text.is_empty()
+                        && reasoning.is_empty()
+                        && !cancel.is_cancelled() =>
+                {
+                    let delay = self
+                        .limits
+                        .retry_base_delay_ms
+                        .saturating_mul(1u64 << (attempt - 1).min(5));
+                    tracing::warn!(
+                        target: "orbit_ai",
+                        "model round failed (attempt {attempt}/{attempts}), retrying in {delay}ms: {}",
+                        err.user_message()
+                    );
+                    if delay > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return (Err(AiError::Cancelled), text, reasoning),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                        }
+                    }
+                }
+                _ => return (streamed, text, reasoning),
+            }
+        }
     }
 
     fn emit_tool(
@@ -1181,6 +1254,7 @@ mod tests {
             AgentLimits {
                 max_rounds: 2,
                 max_tool_output_chars: 1000,
+                ..AgentLimits::default()
             },
         );
         let outcome = a
@@ -1251,6 +1325,203 @@ mod tests {
             outcome.messages.is_empty(),
             "an empty round with neither text nor reasoning must leave no message in the session: {:?}",
             outcome.messages
+        );
+    }
+
+    /// Provider that fails the first `failures` calls with a transient 429, then answers `final_text`.
+    /// `emit_first` controls whether the failing attempts already streamed a text delta before failing.
+    struct FlakyProvider {
+        failures: usize,
+        emit_first: bool,
+        calls: Arc<AtomicUsize>,
+        final_text: String,
+    }
+
+    #[async_trait]
+    impl Provider for FlakyProvider {
+        fn id(&self) -> &str {
+            "flaky"
+        }
+        fn kind(&self) -> crate::provider::ProviderKind {
+            crate::provider::ProviderKind::OpenAi
+        }
+        async fn stream_turn(
+            &self,
+            _req: TurnRequest<'_>,
+            sink: crate::provider::DeltaSink,
+            _cancel: CancellationToken,
+        ) -> crate::error::AiResult<ProviderTurnEnd> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.failures {
+                if self.emit_first {
+                    let _ = sink.send(ProviderDelta::Text("partial".into()));
+                }
+                return Err(AiError::Provider {
+                    status: 429,
+                    body: "rate limited".into(),
+                });
+            }
+            let _ = sink.send(ProviderDelta::Text(self.final_text.clone()));
+            Ok(ProviderTurnEnd {
+                tool_calls: vec![],
+                stop_reason: StopReasonRaw(Some("stop".into())),
+                usage: Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                },
+            })
+        }
+    }
+
+    fn fast_agent(provider: Box<dyn Provider>, sink: EventSink) -> Agent {
+        Agent::new(
+            provider,
+            Arc::new(RecordingHost::default()),
+            Arc::new(AutoApprover),
+            sink,
+            AgentLimits {
+                retry_base_delay_ms: 0,
+                ..AgentLimits::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn transient_provider_error_is_retried_before_any_output() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Box::new(FlakyProvider {
+            failures: 2,
+            emit_first: false,
+            calls: calls.clone(),
+            final_text: "recovered".into(),
+        });
+        let bus = EventBus::new();
+        let a = fast_agent(provider, bus.sink(None));
+        let outcome = a
+            .run(
+                base_req(vec![ChatMessage::user("hi")], AiMode::Agent),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "two retries then success");
+        assert_eq!(outcome.messages.len(), 1);
+        assert_eq!(outcome.messages[0].text, "recovered");
+        assert!(
+            !bus.drain()
+                .iter()
+                .any(|e| matches!(e, AiEvent::Error { .. })),
+            "a recovered transient failure must not surface as an error event"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_error_after_output_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Box::new(FlakyProvider {
+            failures: 1,
+            emit_first: true,
+            calls: calls.clone(),
+            final_text: "unused".into(),
+        });
+        let bus = EventBus::new();
+        let a = fast_agent(provider, bus.sink(None));
+        let outcome = a
+            .run(
+                base_req(vec![ChatMessage::user("hi")], AiMode::Agent),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "retrying after partial text was streamed would duplicate output"
+        );
+        assert!(outcome.error.is_some());
+        assert_eq!(outcome.messages.len(), 1);
+        assert_eq!(outcome.messages[0].text, "partial");
+        assert!(bus.drain().iter().any(|e| matches!(
+            e,
+            AiEvent::Error {
+                retryable: true,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn history_is_retrimmed_between_rounds_of_one_turn() {
+        // Round 1 calls a read tool whose (small) result pushes the history past the budget; round 2 must receive a
+        // window that respects the budget again instead of the untrimmed growing history.
+        let provider = FakeProvider::new(vec![
+            (String::new(), vec![call("c1", "list_requests", json!({}))]),
+            ("done".to_string(), vec![]),
+        ]);
+        let counts = provider.counter();
+        let host = Arc::new(RecordingHost::default());
+        let a = Agent::new(
+            Box::new(provider),
+            host,
+            Arc::new(AutoApprover),
+            EventBus::new().sink(None),
+            AgentLimits::default(),
+        );
+        let mut req = base_req(vec![ChatMessage::user("x".repeat(200))], AiMode::Agent);
+        req.context_budget = 120;
+        let outcome = a.run(req, CancellationToken::new()).await;
+        assert!(outcome.error.is_none());
+        let seen = counts.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        // Round 1: user message (200 chars) is the only message (kept even when over budget, as it is the newest);
+        // round 2: the window is trimmed back down instead of carrying all grown messages.
+        assert!(
+            seen[1] <= 3,
+            "the second round must carry a trimmed window, saw {} messages",
+            seen[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_ends_the_turn_immediately() {
+        struct CancellingHost;
+        #[async_trait]
+        impl ToolHost for CancellingHost {
+            async fn call(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> crate::error::AiResult<ToolOutcome> {
+                Err(AiError::Cancelled)
+            }
+        }
+        let provider = FakeProvider::new(vec![
+            (
+                String::new(),
+                vec![call("c1", "run_request", json!({"requestId":"r1"}))],
+            ),
+            ("should never be requested".to_string(), vec![]),
+        ]);
+        let counts = provider.counter();
+        let a = Agent::new(
+            Box::new(provider),
+            Arc::new(CancellingHost),
+            Arc::new(AutoApprover),
+            EventBus::new().sink(None),
+            AgentLimits::default(),
+        );
+        let outcome = a
+            .run(
+                base_req(vec![ChatMessage::user("run it")], AiMode::Agent),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(outcome.error, Some(AiError::Cancelled)));
+        assert_eq!(
+            counts.lock().unwrap().len(),
+            1,
+            "no further model round after the host reported cancellation"
         );
     }
 

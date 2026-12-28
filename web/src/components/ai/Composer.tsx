@@ -18,6 +18,7 @@ import { useAppStore } from "@/store/useStore";
 import { ModeSelector } from "./ModeSelector";
 import { ModelPicker } from "./ModelPicker";
 import { MentionMenu } from "./MentionMenu";
+import { ContextUsage } from "./ContextUsage";
 import { ReferenceAddButton, ReferenceChips } from "./ReferencePicker";
 
 /**
@@ -78,6 +79,8 @@ export function Composer({
   const collections = useAppStore((s) => s.collections);
   const requests = useAppStore((s) => s.requests);
   const scenarios = useAppStore((s) => s.scenarios);
+  const usage = useAppStore((s) => s.aiUsage);
+  const lastUsage = useAppStore((s) => s.aiLastUsage);
 
   const [mention, setMention] = useState<{
     start: number;
@@ -215,6 +218,7 @@ export function Composer({
         <ReferenceAddButton />
         <ModeSelector mode={mode} onChange={onModeChange} />
         <span className="ml-auto" />
+        <ContextUsage usage={usage} lastUsage={lastUsage} />
         <ModelPicker />
         {streaming ? (
           <Button

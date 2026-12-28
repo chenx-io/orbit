@@ -40,10 +40,24 @@ pub struct AiState {
     pub credentials_path: PathBuf,
     /// Event buffer (drained by frontend polling).
     pub bus: EventBus,
-    /// In-flight turns: turn_id -> cancellation token.
-    turns: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    /// Tools awaiting authorization: call_id -> decision channel.
-    approvals: Arc<Mutex<HashMap<String, oneshot::Sender<Approval>>>>,
+    /// In-flight turns: turn_id -> (owning session, cancellation token).
+    /// The session id lets us enforce **one active turn per session** (concurrent turns would race on the
+    /// load-append-save cycle and lose messages) and the token lets the approval table be scoped per turn.
+    turns: Arc<Mutex<HashMap<String, ActiveTurn>>>,
+    /// Tools awaiting authorization: call_id -> (owning turn, decision channel).
+    approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
+}
+
+/// One in-flight turn.
+struct ActiveTurn {
+    session_id: String,
+    token: CancellationToken,
+}
+
+/// A tool call waiting for the user's confirmation.
+struct PendingApproval {
+    turn_id: String,
+    tx: oneshot::Sender<Approval>,
 }
 
 impl AiState {
@@ -74,7 +88,9 @@ impl AiState {
 
 /// An Approver that waits for the frontend's authorization decision (resolved via `ai_approve_tool`).
 struct UiApprover {
-    approvals: Arc<Mutex<HashMap<String, oneshot::Sender<Approval>>>>,
+    /// Turn this approver serves; recorded with each pending entry so a finishing turn only clears its own approvals.
+    turn_id: String,
+    approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
 }
 
 #[async_trait::async_trait]
@@ -86,10 +102,24 @@ impl Approver for UiApprover {
         cancel: &CancellationToken,
     ) -> Approval {
         let (tx, rx) = oneshot::channel::<Approval>();
-        self.approvals.lock().await.insert(call.id.clone(), tx);
+        self.approvals.lock().await.insert(
+            call.id.clone(),
+            PendingApproval {
+                turn_id: self.turn_id.clone(),
+                tx,
+            },
+        );
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Approval::deny("the user aborted this turn"),
+            _ = cancel.cancelled() => {
+                // Drop our own pending entry on abort: otherwise the sender would linger in the table (and a late
+                // `ai_approve_tool` would "succeed" against a turn that is already gone).
+                let mut map = self.approvals.lock().await;
+                if map.get(&call.id).is_some_and(|p| p.turn_id == self.turn_id) {
+                    map.remove(&call.id);
+                }
+                Approval::deny("the user aborted this turn")
+            }
             decided = rx => decided.unwrap_or_else(|_| Approval::deny("the approval channel was closed")),
         }
     }
@@ -346,7 +376,50 @@ pub fn ai_session_save(state: State<'_, AppState>, session: AiSession) -> Result
 /// Delete a session.
 #[tauri::command]
 pub fn ai_session_delete(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    // Stop any turn still running for this session: otherwise its background task would append messages and save the
+    // session file again right after the delete.
+    if let Ok(turns) = state.ai.turns.try_lock() {
+        for active in turns.values() {
+            if active.session_id == id {
+                active.token.cancel();
+            }
+        }
+    }
     state.ai.sessions.delete(&id).map_err(|e| e.user_message())
+}
+
+/// Context usage of a session (the indicator at the bottom of the composer).
+///
+/// Computed by the exact same `orbit_ai::session::context_usage` the agent uses to trim history, so the number shown
+/// and what is actually sent cannot drift apart: `sent*` is what will go out after budget trimming, `total*` is the whole
+/// session. Token counts are the budget's own rough estimate (2 chars ≈ 1 token), not billing-grade numbers.
+/// An empty id (a session not yet persisted) returns zeros instead of an error.
+#[tauri::command]
+pub fn ai_context_usage(state: State<'_, AppState>, session_id: String) -> Result<Value, String> {
+    let budget = orbit_ai::session::DEFAULT_CONTEXT_BUDGET;
+    let messages = if session_id.trim().is_empty() {
+        Vec::new()
+    } else {
+        state
+            .ai
+            .sessions
+            .load(&session_id)
+            .map_err(|e| e.user_message())?
+            .messages
+    };
+    let usage = orbit_ai::session::context_usage(&messages, budget);
+    Ok(serde_json::json!({
+        "totalMessages": usage.total_messages,
+        "sentMessages": usage.sent_messages,
+        "totalChars": usage.total_chars,
+        "sentChars": usage.sent_chars,
+        "budgetChars": usage.budget_chars,
+        "sentTokens": orbit_ai::session::chars_to_tokens(usage.sent_chars),
+        "totalTokens": orbit_ai::session::chars_to_tokens(usage.total_chars),
+        "budgetTokens": orbit_ai::session::chars_to_tokens(usage.budget_chars),
+        "ratio": usage.ratio(),
+        "trimmed": usage.trimmed(),
+    }))
 }
 
 // ─── External API-definition file references ─────────────────────────────────
@@ -455,7 +528,7 @@ pub async fn ai_start_turn(
         .unwrap_or_else(|| orbit_data::model::DEFAULT_WORKSPACE_ID.to_string());
     let prefs = state.data.ai_prefs();
 
-    // Session: an empty id = create new
+    // Session: an empty id = create new. Kept in memory until the provider / credential / busy checks below pass.
     let mut session = if request.session_id.trim().is_empty() {
         AiSession::new(Some(workspace_id.clone()))
     } else {
@@ -465,17 +538,9 @@ pub async fn ai_start_turn(
             .load(&request.session_id)
             .map_err(|e| e.user_message())?
     };
-    if session.title.is_empty() || session.title == "New chat" {
-        session.title = orbit_ai::session::derive_title(&request.text);
-    }
-    session.push(orbit_ai::ChatMessage::user(request.text.clone()));
-    state
-        .ai
-        .sessions
-        .save(&session)
-        .map_err(|e| e.user_message())?;
 
-    // Provider and credentials
+    // Provider and credentials (validated BEFORE anything is written: saving the user message first left an orphan
+    // session on disk - with a title, but an id the frontend never received - whenever no credential was configured)
     let provider_id = request
         .provider_id
         .clone()
@@ -539,6 +604,38 @@ pub async fn ai_start_turn(
         });
     session.mode = mode;
 
+    // Reserve the turn BEFORE writing the user message: the busy check and the insert must happen under the same lock,
+    // otherwise two quick sends on the same session could both pass the check and then race on the load-append-save cycle.
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    let cancel = CancellationToken::new();
+    {
+        let mut turns = state.ai.turns.lock().await;
+        if turns.values().any(|t| t.session_id == session.id) {
+            return Err(
+                "this session already has a turn in progress; wait for it to finish or stop it first"
+                    .to_string(),
+            );
+        }
+        turns.insert(
+            turn_id.clone(),
+            ActiveTurn {
+                session_id: session.id.clone(),
+                token: cancel.clone(),
+            },
+        );
+    }
+
+    // Every validation passed: now it is safe to record the user message and persist the session.
+    if session.title.is_empty() {
+        session.title = orbit_ai::session::derive_title(&request.text);
+    }
+    session.push(orbit_ai::ChatMessage::user(request.text.clone()));
+    if let Err(e) = state.ai.sessions.save(&session) {
+        // Roll back the reservation so the session is not left permanently "busy".
+        state.ai.turns.lock().await.remove(&turn_id);
+        return Err(e.user_message());
+    }
+
     // Tools / prompt / host
     let tools = orbit_ai::tools::catalog::all_tools();
     let language = orbit_ai::Language::from_tag(&prefs.language);
@@ -552,16 +649,8 @@ pub async fn ai_start_turn(
         bus: state.ai.bus.clone(),
         sessions: state.ai.sessions.clone(),
         session_id: session.id.clone(),
+        cancel: cancel.clone(),
     });
-
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let cancel = CancellationToken::new();
-    state
-        .ai
-        .turns
-        .lock()
-        .await
-        .insert(turn_id.clone(), cancel.clone());
 
     let agent_req = orbit_ai::AgentRunRequest {
         turn_id: turn_id.clone(),
@@ -580,12 +669,14 @@ pub async fn ai_start_turn(
         provider,
         host,
         Arc::new(UiApprover {
+            turn_id: turn_id.clone(),
             approvals: state.ai.approvals.clone(),
         }),
         state.ai.bus.sink(None),
         AgentLimits {
             max_rounds: prefs.max_rounds.clamp(1, 20) as usize,
             max_tool_output_chars: 8_000,
+            ..AgentLimits::default()
         },
     );
 
@@ -595,11 +686,26 @@ pub async fn ai_start_turn(
     let task_session_id = session_id.clone();
     tauri::async_runtime::spawn(async move {
         let outcome = agent.run(agent_req, cancel).await;
-        // Re-read from disk before appending, to avoid concurrent turns overwriting each other's messages
-        let mut updated = ai
-            .sessions
-            .load(&task_session_id)
-            .unwrap_or_else(|_| session.clone());
+        // Re-read from disk before appending, to avoid concurrent turns overwriting each other's messages.
+        // If the file is gone (the user deleted the session while the turn was running), skip the save instead of
+        // resurrecting the deleted session from the in-memory copy.
+        let mut updated = match ai.sessions.load(&task_session_id) {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::warn!(
+                    target: "orbit_ai",
+                    "session {} could not be reloaded, turn result not saved: {}",
+                    task_session_id,
+                    e.user_message()
+                );
+                ai.approvals
+                    .lock()
+                    .await
+                    .retain(|_, pending| pending.turn_id != task_turn_id);
+                ai.turns.lock().await.remove(&task_turn_id);
+                return;
+            }
+        };
         for message in outcome.messages {
             updated.messages.push(message);
         }
@@ -607,11 +713,19 @@ pub async fn ai_start_turn(
         // Mode is remembered with the session: reopening this session continues with the same working style.
         // Do not overwrite `plan` here: it is written by the host during tool calls and may have just been written.
         updated.mode = mode;
+        // Report actual token usage of the latest completed turn (providers that do not report usage leave the previous value).
+        if outcome.usage.total() > 0 {
+            updated.last_usage = Some(outcome.usage);
+        }
         if let Err(e) = ai.sessions.save(&updated) {
             tracing::warn!(target: "orbit_ai", "failed to save session: {}", e.user_message());
         }
+        // Only clean up this turn's own approvals: another session may have a concurrent turn awaiting confirmation.
+        ai.approvals
+            .lock()
+            .await
+            .retain(|_, pending| pending.turn_id != task_turn_id);
         ai.turns.lock().await.remove(&task_turn_id);
-        ai.approvals.lock().await.clear();
     });
 
     Ok(StartTurnResponse {
@@ -625,8 +739,8 @@ pub async fn ai_start_turn(
 pub async fn ai_abort_turn(state: State<'_, AppState>, turn_id: String) -> Result<bool, String> {
     let turns = state.ai.turns.lock().await;
     match turns.get(&turn_id) {
-        Some(token) => {
-            token.cancel();
+        Some(active) => {
+            active.token.cancel();
             Ok(true)
         }
         None => Ok(false),
@@ -641,8 +755,8 @@ pub async fn ai_approve_tool(
     allow: bool,
     note: Option<String>,
 ) -> Result<bool, String> {
-    let sender = state.ai.approvals.lock().await.remove(&call_id);
-    let Some(tx) = sender else {
+    let pending = state.ai.approvals.lock().await.remove(&call_id);
+    let Some(pending) = pending else {
         return Ok(false);
     };
     let approval = if allow {
@@ -650,7 +764,7 @@ pub async fn ai_approve_tool(
     } else {
         Approval::deny(note.unwrap_or_else(|| "the user rejected this operation".into()))
     };
-    Ok(tx.send(approval).is_ok())
+    Ok(pending.tx.send(approval).is_ok())
 }
 
 /// Drain and clear the AI event buffer (frontend polling).

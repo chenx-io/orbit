@@ -38,11 +38,13 @@ pub const WRITE_TOOLS: &[&str] = &[
     "create_scenario",
     "update_scenario",
     "create_suite",
+    "update_suite",
     "create_data_set",
+    "update_data_set",
 ];
 
 /// Execute tools (always require confirmation; load tests also confirm the parameter caps).
-pub const EXECUTE_TOOLS: &[&str] = &["run_request", "run_scenario", "run_load_test"];
+pub const EXECUTE_TOOLS: &[&str] = &["run_request", "run_scenario", "run_suite", "run_load_test"];
 
 /// Plan tools (visible only in Plan mode; produce no side effects).
 pub const PLAN_TOOLS: &[&str] = &["present_plan"];
@@ -204,7 +206,9 @@ Call it before editing a request or an action.".into(),
         ToolSpec {
             name: "list_scenarios".into(),
             kind: ToolKind::Read,
-            description: "List automation scenarios (id, name, priority, folder, step count) and suites.".into(),
+            description: "List automation scenarios (id, name, priority, folder, step count), suites and CSV data sets \
+(id, name, columns, rowCount). Use it to get real ids for create/update_scenario (dataSetId), create_suite / update_suite \
+(memberIds) and run_suite.".into(),
             parameters: object_schema(json!({}), &[]),
         },
         ToolSpec {
@@ -429,12 +433,40 @@ passing it = update that item. An update **immediately affects every request ref
             ),
         },
         ToolSpec {
+            name: "update_suite".into(),
+            kind: ToolKind::Write,
+            description: format!(
+                "Edit an existing test suite (patch has JSON Merge Patch semantics; arrays such as memberIds are replaced wholesale). \
+{SUITE_SHAPE}"
+            ),
+            parameters: object_schema(
+                json!({
+                    "suiteId": string_prop("suite id (from list_scenarios)"),
+                    "patch": entity_prop("fields to override, e.g. {\"memberIds\":[\"sc-1\",\"sc-2\"],\"runMode\":\"parallel\"}"),
+                }),
+                &["suiteId", "patch"],
+            ),
+        },
+        ToolSpec {
             name: "create_data_set".into(),
             kind: ToolKind::Write,
             description: format!("Create a CSV data-driven data set. {DATASET_SHAPE}"),
             parameters: object_schema(
                 json!({ "dataSet": entity_prop(DATASET_SHAPE) }),
                 &["dataSet"],
+            ),
+        },
+        ToolSpec {
+            name: "update_data_set".into(),
+            kind: ToolKind::Write,
+            description: "Edit an existing CSV data set (patch has JSON Merge Patch semantics; changing `csv` re-derives columns / rowCount automatically)."
+                .into(),
+            parameters: object_schema(
+                json!({
+                    "dataSetId": string_prop("data set id (from list_scenarios)"),
+                    "patch": entity_prop("fields to override, e.g. {\"name\":\"users\",\"csv\":\"user,pass\\na,1\\nb,2\"}"),
+                }),
+                &["dataSetId", "patch"],
             ),
         },
         // ─── execute (confirm each time) ───
@@ -454,30 +486,66 @@ and returns status code, duration, response body summary and assertion results."
         ToolSpec {
             name: "run_scenario".into(),
             kind: ToolKind::Execute,
-            description: "Run an automation scenario and return step results and the pass rate.".into(),
+            description: "Run one automation scenario and return step results and the pass rate. \
+`environmentId` overrides the scenario's own environment for this run. Note: data-driven rows (`useDataSet` / `dataSetId`) \
+are **not** expanded by this run - it executes the scenario steps once with the environment variables; mention this to the user \
+when the scenario is data-driven.".into(),
             parameters: object_schema(
                 json!({
                     "scenarioId": string_prop("scenario id"),
-                    "environmentId": string_prop("environment id (optional)"),
+                    "environmentId": string_prop("environment id to override the scenario environment (optional)"),
                 }),
                 &["scenarioId"],
             ),
         },
         ToolSpec {
+            name: "run_suite".into(),
+            kind: ToolKind::Execute,
+            description: "Run a test suite: its member scenarios are executed in `memberIds` order and the per-scenario results are \
+aggregated into one pass/fail summary. `environmentId` overrides the suite environment; otherwise the suite's own envId applies \
+(falling back to each scenario's environment when the suite has none).".into(),
+            parameters: object_schema(
+                json!({
+                    "suiteId": string_prop("suite id (from list_scenarios)"),
+                    "environmentId": string_prop("environment id to override the suite environment (optional)"),
+                }),
+                &["suiteId"],
+            ),
+        },
+        ToolSpec {
             name: "run_load_test".into(),
             kind: ToolKind::Execute,
-            description: "Start a load test against a request (it generates real load and requires user confirmation first).\
-Returns average/P95/P99 latency, RPS and error rate.".into(),
+            description: "Start a load test against an HTTP request (it generates real load and requires user confirmation first). \
+Returns average/P95/P99 latency, RPS, error rate and the threshold results. \
+Caps enforced by the product: `vus` is clamped to 1-100 and `durationSec` to 1-120 (the result reports `applied` and `clamped` when \
+the requested values were reduced - say so when reporting back).".into(),
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id under load test"),
-                    "vus": number_prop("virtual users (1-500)"),
-                    "durationSec": number_prop("duration in seconds (1-600)"),
+                    "vus": number_prop("virtual users (1-100; values above are clamped)"),
+                    "durationSec": number_prop("duration in seconds (1-120; values above are clamped)"),
                     "rampUpSec": number_prop("ramp-up time in seconds (optional)"),
                     "thresholds": {
                         "type": "array",
-                        "description": "thresholds (optional), e.g. [{\"metric\":\"p95\",\"op\":\"lt\",\"value\":500}]",
-                        "items": { "type": "object", "additionalProperties": true }
+                        "description": "pass/fail gates (optional). Either an expression string in engine syntax, e.g. \
+\"http_req_duration: p(95) < 500\" / \"http_req_failed: rate < 0.01\" / \"http_reqs: count > 100\", or an object \
+{\"metric\":\"p95\",\"op\":\"lt\",\"value\":500}. Object metrics: p50/p90/p95/p99/avg/min/max/med (duration ms), \
+errorRate (ratio 0-1), requests (count); ops: lt/lte/gt/gte.",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "metric": { "type": "string" },
+                                        "op": { "type": "string" },
+                                        "value": { "type": "number" }
+                                    },
+                                    "required": ["metric", "op", "value"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
                     },
                 }),
                 &["requestId", "vus", "durationSec"],
@@ -722,6 +790,36 @@ mod tests {
         let run = tools.iter().find(|t| t.name == "run_load_test").unwrap();
         let required = run.parameters["required"].as_array().unwrap();
         assert_eq!(required.len(), 3);
+    }
+
+    /// The follow-up tools for suites / data sets and the load-test contract must stay discoverable and honest:
+    /// the schema must describe the caps and threshold shapes the host actually honors.
+    #[test]
+    fn suite_and_dataset_follow_up_tools_and_load_contract() {
+        for name in ["update_suite", "update_data_set", "run_suite"] {
+            assert!(kind_of(name).is_some(), "missing tool {name}");
+        }
+        assert_eq!(kind_of("run_suite"), Some(ToolKind::Execute));
+
+        let tools = all_tools();
+        let load = tools.iter().find(|t| t.name == "run_load_test").unwrap();
+        let desc = &load.description;
+        assert!(
+            desc.contains("clamped"),
+            "must state the vus/duration caps: {desc}"
+        );
+        let threshold_desc = load.parameters["properties"]["thresholds"]["items"]["oneOf"]
+            .as_array()
+            .expect("thresholds accept both expression strings and {metric,op,value} objects");
+        assert_eq!(threshold_desc.len(), 2);
+
+        let list = tools.iter().find(|t| t.name == "list_scenarios").unwrap();
+        assert!(
+            list.description.contains("data sets"),
+            "list_scenarios must expose data sets so ids can be discovered"
+        );
+        let run_scenario = tools.iter().find(|t| t.name == "run_scenario").unwrap();
+        assert!(run_scenario.description.contains("not"));
     }
 
     #[test]

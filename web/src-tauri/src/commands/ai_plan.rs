@@ -406,16 +406,103 @@ pub fn build_scenario_plan_yaml(
     serde_yaml::to_string(&plan).map_err(|e| format!("Failed to generate case plan: {e}"))
 }
 
+/// Normalize the `thresholds` argument of `run_load_test` into engine expressions.
+///
+/// Accepted item shapes:
+/// - a raw expression string in the engine syntax (`"http_req_duration: p(95) < 500"`), validated by the real parser;
+/// - an object `{metric, op, value}` documented in the tool schema:
+///   - `p50` / `p90` / `p95` / `p99` / `avg` / `min` / `max` / `med` → `http_req_duration: <agg> <op> <value>` (ms);
+///   - `errorRate` → `http_req_failed: rate <op> <value>` (ratio 0-1);
+///   - `requests` → `http_reqs: count <op> <value>`.
+///
+/// Every produced expression is parsed by [`orbit_engine::thresholds::ThresholdSet`], so a typo fails here with a readable
+/// message instead of silently producing a gate that is never evaluated.
+pub fn normalize_thresholds(value: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or_else(|| "thresholds must be an array".to_string())?;
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let expr = match item {
+            Value::String(s) => s.trim().to_string(),
+            Value::Object(obj) => {
+                let metric = obj
+                    .get("metric")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "threshold object needs a `metric` string".to_string())?;
+                let op_raw = obj
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "threshold object needs an `op` string".to_string())?;
+                let value = obj
+                    .get("value")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| "threshold object needs a numeric `value`".to_string())?;
+                let op = match op_raw.trim() {
+                    "lt" | "<" => "<",
+                    "lte" | "<=" => "<=",
+                    "gt" | ">" => ">",
+                    "gte" | ">=" => ">=",
+                    other => {
+                        return Err(format!(
+                            "unsupported threshold op `{other}` (use lt / lte / gt / gte)"
+                        ))
+                    }
+                };
+                let num = if (value - value.round()).abs() < f64::EPSILON {
+                    format!("{}", value.round() as i64)
+                } else {
+                    format!("{value}")
+                };
+                let metric_expr = match metric.trim() {
+                    "p50" => format!("http_req_duration: p(50) {op} {num}"),
+                    "p90" => format!("http_req_duration: p(90) {op} {num}"),
+                    "p95" => format!("http_req_duration: p(95) {op} {num}"),
+                    "p99" => format!("http_req_duration: p(99) {op} {num}"),
+                    other @ ("avg" | "min" | "max" | "med") => {
+                        format!("http_req_duration: {other} {op} {num}")
+                    }
+                    "errorRate" | "error_rate" => format!("http_req_failed: rate {op} {num}"),
+                    "requests" | "count" => format!("http_reqs: count {op} {num}"),
+                    other => {
+                        return Err(format!(
+                            "unsupported threshold metric `{other}` (use p50/p90/p95/p99/avg/min/max/med/errorRate/requests, \
+                             or pass a raw expression string)"
+                        ))
+                    }
+                };
+                metric_expr
+            }
+            _ => return Err("each threshold must be an expression string or an object".into()),
+        };
+        if expr.is_empty() {
+            return Err("threshold expression must not be empty".into());
+        }
+        let mut set = orbit_engine::thresholds::ThresholdSet::new();
+        set.parse_and_add(&expr)
+            .map_err(|e| format!("invalid threshold `{expr}`: {e}"))?;
+        out.push(expr);
+    }
+    Ok(out)
+}
+
 /// Build a load-test plan YAML from a single HTTP request (isomorphic to the frontend `buildLoadYaml`, constant concurrency).
+///
+/// `thresholds` are engine expressions (already normalized by [`normalize_thresholds`]); they become the plan's top-level
+/// `thresholds` so the runner evaluates them at the end of the run.
 pub fn build_load_plan_yaml(
     request: &HttpRequest,
     vus: u32,
     duration_secs: u64,
     ramp_up_secs: u64,
+    thresholds: &[String],
 ) -> Result<String, String> {
     let duration = format_duration_ms(duration_secs.saturating_mul(1000));
     let ramp_up = format_duration_ms(ramp_up_secs.saturating_mul(1000));
-    let plan = json!({
+    let mut plan = json!({
         "name": "AI Load Test",
         "scenarios": [{
             "name": if request.name.is_empty() { "request" } else { &request.name },
@@ -428,6 +515,9 @@ pub fn build_load_plan_yaml(
             "steps": [{ "type": "request", "request": request_node(request) }],
         }]
     });
+    if !thresholds.is_empty() {
+        plan["thresholds"] = json!(thresholds);
+    }
     serde_yaml::to_string(&plan).map_err(|e| format!("Failed to generate load-test plan: {e}"))
 }
 
@@ -672,7 +762,7 @@ mod tests {
 
     #[test]
     fn load_yaml_parses_with_engine_and_keeps_placeholders() {
-        let yaml = build_load_plan_yaml(&http_req(), 20, 30, 5).unwrap();
+        let yaml = build_load_plan_yaml(&http_req(), 20, 30, 5, &[]).unwrap();
         assert!(
             yaml.contains("{{token}}"),
             "placeholder must be preserved verbatim: {yaml}"
@@ -680,6 +770,50 @@ mod tests {
         let plan =
             orbit_config::from_str(&yaml).expect("engine must be able to parse the load-test plan");
         assert_eq!(plan.scenarios.len(), 1);
+        assert!(plan.thresholds.is_empty());
+    }
+
+    #[test]
+    fn thresholds_accept_objects_and_raw_expressions() {
+        let raw = json!([
+            { "metric": "p95", "op": "lt", "value": 500 },
+            { "metric": "errorRate", "op": "lte", "value": 0.01 },
+            { "metric": "requests", "op": "gt", "value": 100 },
+            "http_req_duration: avg < 200"
+        ]);
+        let out = normalize_thresholds(Some(&raw)).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "http_req_duration: p(95) < 500".to_string(),
+                "http_req_failed: rate <= 0.01".to_string(),
+                "http_reqs: count > 100".to_string(),
+                "http_req_duration: avg < 200".to_string(),
+            ]
+        );
+        assert!(normalize_thresholds(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn thresholds_reject_unknown_metric_op_and_bad_expression() {
+        let bad_metric = json!([{ "metric": "rps", "op": "lt", "value": 1 }]);
+        assert!(normalize_thresholds(Some(&bad_metric))
+            .unwrap_err()
+            .contains("unsupported threshold metric"));
+        let bad_op = json!([{ "metric": "p95", "op": "eq", "value": 1 }]);
+        assert!(normalize_thresholds(Some(&bad_op))
+            .unwrap_err()
+            .contains("unsupported threshold op"));
+        let bad_expr = json!(["nonsense expression"]);
+        assert!(normalize_thresholds(Some(&bad_expr)).is_err());
+    }
+
+    #[test]
+    fn load_yaml_carries_thresholds_into_the_plan() {
+        let thresholds = vec!["http_req_duration: p(95) < 500".to_string()];
+        let yaml = build_load_plan_yaml(&http_req(), 10, 5, 1, &thresholds).unwrap();
+        let plan = orbit_config::from_str(&yaml).expect("plan must parse");
+        assert_eq!(plan.thresholds, thresholds);
     }
 
     #[test]

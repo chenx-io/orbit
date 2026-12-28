@@ -140,6 +140,7 @@ export {
   aiApproveTool,
   aiConfigGet,
   aiConfigSave,
+  aiContextUsage,
   aiCredentialList,
   aiCredentialRemove,
   aiCredentialSave,
@@ -156,6 +157,7 @@ export {
 } from "./ai";
 export type {
   AiContextSummary,
+  AiContextUsage,
   AiCredentialInput,
   AiCredentialView,
   AiDiffKind,

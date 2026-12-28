@@ -60,6 +60,10 @@ pub struct AiSession {
     /// Most recent plan produced (Plan mode), persisted with the session so it survives a refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanArtifact>,
+    /// Token usage reported by the model for the most recent completed turn (`None` before the first turn or when the
+    /// provider does not report usage); shown next to the estimated context usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_usage: Option<crate::message::Usage>,
     /// Message list.
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
@@ -83,6 +87,7 @@ impl AiSession {
             model: None,
             mode: AiMode::default(),
             plan: None,
+            last_usage: None,
             messages: Vec::new(),
             created_at: now,
             updated_at: now,

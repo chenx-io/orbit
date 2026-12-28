@@ -1054,6 +1054,10 @@ const en: Record<string, string> = {
   "ai.session.delete": "Delete conversation",
   "ai.context.selection": "Selected: {0}",
   "ai.context.clear": "Remove this context",
+  "ai.context.tooltip":
+    "Sending {0}/{1} messages · ≈{2} / {3} tokens (rough: 2 chars ≈ 1 token)",
+  "ai.context.trimmed": "history trimmed to fit the budget",
+  "ai.context.lastTurn": "last turn actual ↑{0} ↓{1}",
   "ai.inputPlaceholder":
     "Describe what you need, or type @ to reference a collection / request / scenario / definition file",
   "ai.enterHint": "Enter to send · Shift+Enter for newline",
@@ -1102,7 +1106,9 @@ const en: Record<string, string> = {
   "ai.action.createScenarioFolder": "Create scenario folder",
   "ai.action.updateScenario": "Update scenario",
   "ai.action.createSuite": "Create test suite",
+  "ai.action.updateSuite": "Update test suite",
   "ai.action.createDataSet": "Create data set",
+  "ai.action.updateDataSet": "Update data set",
   "ai.action.saveActionTemplate": "Save library item",
   "ai.action.deleteActionTemplate": "Delete library item",
 
@@ -1137,9 +1143,12 @@ const en: Record<string, string> = {
   "ai.tool.create_scenario": "Create scenario",
   "ai.tool.update_scenario": "Update scenario",
   "ai.tool.create_suite": "Create test suite",
+  "ai.tool.update_suite": "Update test suite",
   "ai.tool.create_data_set": "Create data set",
+  "ai.tool.update_data_set": "Update data set",
   "ai.tool.run_request": "Run request",
   "ai.tool.run_scenario": "Run scenario",
+  "ai.tool.run_suite": "Run test suite",
   "ai.tool.run_load_test": "Run load test",
 
   "ai.settings.title": "AI settings",

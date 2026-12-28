@@ -73,8 +73,18 @@ pub enum ProposalAction {
     },
     /// Create a test suite.
     CreateSuite,
+    /// Update an existing test suite.
+    UpdateSuite {
+        /// Target suite id.
+        suite_id: String,
+    },
     /// Create a CSV dataset.
     CreateDataSet,
+    /// Update an existing CSV dataset.
+    UpdateDataSet {
+        /// Target dataset id.
+        data_set_id: String,
+    },
     /// Add / update an action-library entry (`template_id` is `None` = create new).
     SaveActionTemplate {
         /// Target entry id (`None` = create new).
