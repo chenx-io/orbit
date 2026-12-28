@@ -681,7 +681,7 @@ pub async fn ai_start_turn(
         state.ai.bus.sink(None),
         AgentLimits {
             max_rounds: prefs.max_rounds.clamp(1, 20) as usize,
-            max_tool_output_chars: 8_000,
+            max_tool_output_chars: 12_000,
             ..AgentLimits::default()
         },
     );

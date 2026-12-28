@@ -681,8 +681,30 @@ impl TauriToolHost {
                 let mut merged = serde_json::to_value(&existing)?;
                 vd::merge_patch(&mut merged, patch);
                 merged["id"] = json!(request_id);
-                let entity = vd::normalize_request_with_env(&merged, &self.action_env())
-                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                // Only the action fields the patch actually resends are re-checked. A patch that leaves the actions
+                // alone must not be blocked by a legacy bad reference stored on the request (e.g. a db action whose
+                // datasource was deleted): the model has no tool to create datasources and cannot repair it.
+                let mut touched_fields: Vec<&str> = Vec::new();
+                if ["preActions", "preResolveActions", "prereqScript"]
+                    .iter()
+                    .any(|f| patch.get(*f).is_some())
+                {
+                    touched_fields.push("preActions");
+                }
+                if ["postActions", "postreqScript"]
+                    .iter()
+                    .any(|f| patch.get(*f).is_some())
+                {
+                    touched_fields.push("postActions");
+                }
+                let scope = if touched_fields.is_empty() {
+                    vd::ActionRefScope::Skip
+                } else {
+                    vd::ActionRefScope::Fields(&touched_fields)
+                };
+                let entity =
+                    vd::normalize_request_with_env_scope(&merged, &self.action_env(), scope)
+                        .map_err(|e| Self::tool_err(name, e.user_message()))?;
                 Prepared {
                     scope: "request",
                     title: format!("Update request: {}", entity.name()),
@@ -711,21 +733,37 @@ impl TauriToolHost {
                     )
                 })?;
                 let mut value = serde_json::to_value(&existing)?;
-                // Index convention: matches the "execution order" list returned by get_request (including the built-in interpolation node)
+                // Work on the canonical (execution-order) list right away: the indices then mean the same thing for
+                // lookup, for the proposal summary and for the validation scope below (get_request returns that view).
+                if let Some(obj) = value.as_object_mut() {
+                    vd::canonicalize_actions(obj)
+                        .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                }
                 let field = list.field();
                 let index_of = |key: &str| -> AiResult<usize> {
                     vd::require_index(args, key).map_err(|e| Self::tool_err(name, e.user_message()))
                 };
                 let target_of = |index: usize| value.get(field).and_then(|v| v.get(index)).cloned();
+                let len_before = value
+                    .get(field)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
 
-                let (op, target) = match name {
+                // `touched` = the index in the canonical list this call writes to; only that action is checked
+                // afterwards (see ActionRefScope). delete / move introduce no new references.
+                let (op, target, touched) = match name {
                     "update_action" => {
                         let index = index_of("index")?;
                         let patch = args
                             .get("patch")
                             .cloned()
                             .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
-                        (vd::ActionOp::Update { index, patch }, target_of(index))
+                        (
+                            vd::ActionOp::Update { index, patch },
+                            target_of(index),
+                            Some(index),
+                        )
                     }
                     "insert_action" => {
                         let raw = args
@@ -735,22 +773,26 @@ impl TauriToolHost {
                         // Normalize first (tolerating a bare string / missing type), while blocking "inserting the built-in interpolation node"
                         let action = vd::normalize_single_action(&raw)
                             .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                        let at = vd::opt_u64(args, "index")
+                            .map(|v| v as usize)
+                            .unwrap_or(len_before);
                         (
                             vd::ActionOp::Insert {
                                 index: vd::opt_u64(args, "index").map(|v| v as usize),
                                 action: action.clone(),
                             },
                             Some(action),
+                            Some(at),
                         )
                     }
                     "delete_action" => {
                         let index = index_of("index")?;
-                        (vd::ActionOp::Delete { index }, target_of(index))
+                        (vd::ActionOp::Delete { index }, target_of(index), None)
                     }
                     _ => {
                         let from = index_of("from")?;
                         let to = index_of("to")?;
-                        (vd::ActionOp::Move { from, to }, target_of(from))
+                        (vd::ActionOp::Move { from, to }, target_of(from), None)
                     }
                 };
                 let what = target
@@ -766,8 +808,16 @@ impl TauriToolHost {
                 vd::edit_actions(&mut value, list, op)
                     .map_err(|e| Self::tool_err(name, e.user_message()))?;
                 value["id"] = json!(request_id);
-                let entity = vd::normalize_request_with_env(&value, &self.action_env())
-                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                let touched_slots: Vec<(&str, usize)> =
+                    touched.map(|i| (field, i)).into_iter().collect();
+                let scope = if touched_slots.is_empty() {
+                    vd::ActionRefScope::Skip
+                } else {
+                    vd::ActionRefScope::Only(&touched_slots)
+                };
+                let entity =
+                    vd::normalize_request_with_env_scope(&value, &self.action_env(), scope)
+                        .map_err(|e| Self::tool_err(name, e.user_message()))?;
                 Prepared {
                     scope: "request",
                     title,
@@ -2994,12 +3044,25 @@ impl ToolHost for TauriToolHost {
                 self.notify_changed(prepared.scope);
                 // Include the id in the summary: this is the **only** place the model can get the new object's id. Previously it only returned "Applied: Create request: Login",
                 // so when the model wanted to edit that request next it had to fabricate an id from memory, causing cascading "request req-xxx does not exist" failures.
-                let summary = match prepared.after.get("id").and_then(|v| v.as_str()) {
+                let mut summary = match prepared.after.get("id").and_then(|v| v.as_str()) {
                     Some(id) if !id.is_empty() => {
                         format!("Applied: {} (id={id})", prepared.title)
                     }
                     _ => format!("Applied: {}", prepared.title),
                 };
+                // Legacy bad references left on the request (not touched by this write) do not block it, but they are
+                // reported so the model tells the user to repair / delete them instead of pretending all is well.
+                if let Some(after) = prepared.after.as_object() {
+                    let issues = vd::action_ref_warnings(after, &self.action_env());
+                    if !issues.is_empty() {
+                        summary.push_str(&format!(
+                            "\nNote: this request still has {} action reference(s) that do not resolve, untouched by this edit: {}. \
+                             Tell the user to fix or delete them in the interface module.",
+                            issues.len(),
+                            issues.join(" | ")
+                        ));
+                    }
+                }
                 let proposal = Proposal::new(
                     name,
                     prepared.title.clone(),
@@ -3334,6 +3397,119 @@ mod tests {
         }
         assert!(remove_request_node(&mut items, "r2"));
         assert_eq!(items.len(), 1);
+    }
+
+    /// Regression for a request that already carries a broken db action (datasource deleted, so `datasource` is "").
+    ///
+    /// Before: every write on that request (update_request, insert_action, delete_action ...) failed validation on the
+    /// **stored** bad action, the request was unwritable, and the model could not even delete the broken action
+    /// because deleting also ran the same full check. Now: edits that do not touch it go through, the leftover is
+    /// reported in the summary, the broken action can be deleted, and only editing it reports `preActions[1]`
+    /// (zero-based, the same index get_request / delete_action use).
+    #[tokio::test]
+    async fn legacy_bad_action_does_not_block_unrelated_writes_on_the_same_request() {
+        let dir = std::env::temp_dir().join(format!("orbit-ai-legacy-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let raw = json!({
+            "id": "req-legacy", "name": "登录c", "protocol": "http", "method": "POST", "url": "https://x/login",
+            "preActions": [
+                { "type": "interpolate" },
+                { "type": "db", "datasource": "", "sql": "SELECT 1" }
+            ]
+        });
+        // Stored directly (bypassing validation): this is the state older data is in.
+        let request: ApiRequest = serde_json::from_value(raw).unwrap();
+        data.upsert_request(request).await.unwrap();
+
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: Arc::new(orbit_datasource::DataSourceRegistry::new()),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // 1. A patch that only sets assertions is applied, and the leftover is reported.
+        let out = host
+            .call(
+                "update_request",
+                &json!({
+                    "requestId": "req-legacy",
+                    "patch": { "assertions": [{ "type": "status", "value": 200 }, { "type": "duration_lt", "value": "2s" }] }
+                }),
+            )
+            .await
+            .expect("an assertion-only patch must not be blocked by a legacy db action");
+        assert!(out.summary.starts_with("Applied:"), "{}", out.summary);
+        assert!(
+            out.summary.contains("still has 1 action reference"),
+            "{}",
+            out.summary
+        );
+        assert!(out.summary.contains("preActions[1]"), "{}", out.summary);
+
+        // 2. Inserting into the post list works as well.
+        let out = host
+            .call(
+                "insert_action",
+                &json!({
+                    "requestId": "req-legacy", "list": "post",
+                    "action": { "type": "script", "code": "pm.environment.set('token', 'x')" }
+                }),
+            )
+            .await
+            .expect("inserting a post action must not be blocked by the legacy pre action");
+        assert!(out.summary.starts_with("Applied:"), "{}", out.summary);
+
+        // 3. Touching the broken action itself is rejected with the zero-based index of the canonical list.
+        let err = host
+            .call(
+                "update_action",
+                &json!({ "requestId": "req-legacy", "list": "pre", "index": 1, "patch": { "sql": "SELECT 2" } }),
+            )
+            .await
+            .expect_err("editing the broken db action must still be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("preActions[1]"), "{msg}");
+        assert!(msg.contains("no datasource yet"), "{msg}");
+
+        // 4. Deleting the broken action succeeds; afterwards the request is clean.
+        let out = host
+            .call(
+                "delete_action",
+                &json!({ "requestId": "req-legacy", "list": "pre", "index": 1 }),
+            )
+            .await
+            .expect("deleting the broken action must succeed");
+        assert!(out.summary.starts_with("Applied:"), "{}", out.summary);
+        assert!(
+            !out.summary.contains("still has"),
+            "no leftover warning after the bad action is gone: {}",
+            out.summary
+        );
+        let clean = data.request("req-legacy").unwrap();
+        assert_eq!(
+            clean.pre_actions().len(),
+            1,
+            "only the interpolation anchor remains"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

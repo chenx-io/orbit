@@ -98,7 +98,9 @@ impl Default for AgentLimits {
     fn default() -> Self {
         Self {
             max_rounds: 8,
-            max_tool_output_chars: 8_000,
+            // The structured payload now travels with the result (a full request JSON + its actions can easily be
+            // several thousand characters), so the cap has to leave room for data rather than only a headline.
+            max_tool_output_chars: 12_000,
             retry_attempts: 2,
             retry_base_delay_ms: 800,
         }
@@ -401,7 +403,7 @@ impl Agent {
                             },
                             None,
                         );
-                        let content = clip_text(&o.summary, self.limits.max_tool_output_chars);
+                        let content = o.model_content(self.limits.max_tool_output_chars);
                         let m = ChatMessage::tool_result(
                             call.id.clone(),
                             call.name.clone(),
@@ -799,6 +801,42 @@ mod tests {
             bus.sink(None),
             AgentLimits::default(),
         )
+    }
+
+    /// The structured payload must reach the model, not just the one-line summary.
+    ///
+    /// Regression: only `summary` used to be written into the tool message (the payload was reserved for the UI card),
+    /// so a `get_request` / `list_requests` result reached the model as "request 登录c (http)" with no actions, ids or
+    /// field values - the model could only guess indices and re-send blind edits.
+    #[tokio::test]
+    async fn tool_payload_is_fed_back_to_the_model() {
+        let provider = FakeProvider::new(vec![
+            (String::new(), vec![call("c1", "list_requests", json!({}))]),
+            ("done".to_string(), vec![]),
+        ]);
+        let host = Arc::new(RecordingHost::default());
+        let approver = Arc::new(CountingApprover {
+            calls: AtomicUsize::new(0),
+            allow: true,
+        });
+        let a = agent(provider, host.clone(), approver, EventBus::new());
+
+        let outcome = a
+            .run(
+                base_req(vec![ChatMessage::user("show requests")], AiMode::Agent),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(outcome.error.is_none());
+        let tool_msg = &outcome.messages[1];
+        assert_eq!(tool_msg.role, crate::message::Role::Tool);
+        assert!(tool_msg.text.starts_with("ok"), "{}", tool_msg.text);
+        assert!(
+            tool_msg.text.contains("\"items\":[]"),
+            "payload JSON must be part of the tool message: {}",
+            tool_msg.text
+        );
     }
 
     #[tokio::test]

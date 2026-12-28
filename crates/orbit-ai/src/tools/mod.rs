@@ -80,9 +80,9 @@ impl ToolSpec {
 pub struct ToolOutcome {
     /// Whether it succeeded.
     pub ok: bool,
-    /// Short conclusion fed back to the model (kept terse to avoid context bloat).
+    /// Short conclusion (one-line headline; shown on the UI card).
     pub summary: String,
-    /// Structured result (for UI card display; may be truncated).
+    /// Structured result: the actual data of the call (ids, indices, field values). Fed to the model **and** to the UI.
     pub payload: Value,
     /// Changes already persisted by a write op (`None` = pure read or no data change).
     pub proposal: Option<Proposal>,
@@ -100,6 +100,25 @@ impl ToolOutcome {
             proposal: None,
             plan: None,
         }
+    }
+
+    /// Text fed back to the model: the headline plus the structured payload.
+    ///
+    /// Previously only `summary` went into the tool message while the payload was reserved for the UI card, so every
+    /// read tool reached the model as a bare headline ("4 requests in total", "request X (http)") with no ids, indices
+    /// or values - the model had to guess (or blind-retry) whenever it needed to act on real data.
+    pub fn model_content(&self, max_chars: usize) -> String {
+        let text = if self.payload.is_null() {
+            self.summary.clone()
+        } else {
+            match serde_json::to_string(&self.payload) {
+                Ok(json) if !json.is_empty() && json != "null" => {
+                    format!("{}\n{json}", self.summary)
+                }
+                _ => self.summary.clone(),
+            }
+        };
+        crate::tools::validate::clip_text(&text, max_chars)
     }
 
     /// Failure result (fed back to the model as `ok: false` so it can correct itself).

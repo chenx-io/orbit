@@ -272,58 +272,122 @@ pub fn canonicalize_actions(obj: &mut serde_json::Map<String, Value>) -> AiResul
 /// give the available list instead of letting the model invent ids from memory - an invented id only blows up at execution time, and what the user sees is
 /// "query failed" rather than "the id was wrong".
 pub fn validate_action_env(obj: &serde_json::Map<String, Value>, env: &ActionEnv) -> AiResult<()> {
+    validate_action_env_scoped(obj, env, ActionRefScope::All)
+}
+
+/// Which positions of the action lists [`validate_action_env_scoped`] checks.
+///
+/// A write must only answer for what it **introduces or rewrites**: actions already stored on the request are not the
+/// model's output, and a legacy bad reference (e.g. a db action whose datasource was deleted, or never set) must not
+/// block every unrelated write on that request. The model has no tool to create datasources, so blocking it there leaves
+/// the user (and the model) unable to fix the request at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionRefScope<'a> {
+    /// Check every action of every list (new requests).
+    All,
+    /// Check every action of the listed canonical fields (a patch that resends `preActions` / `postActions`).
+    Fields(&'a [&'a str]),
+    /// Check only the given `(field, index)` positions; the index is zero-based in the canonical, execution-order list,
+    /// the same convention as `get_request` and the `index` argument of the action-level tools.
+    Only(&'a [(&'a str, usize)]),
+    /// Check nothing: the operation cannot introduce a new external reference (`delete_action` / `move_action`, or a
+    /// patch that does not touch the action fields).
+    Skip,
+}
+
+/// Validate the external references in the action lists, restricted to `scope`.
+pub fn validate_action_env_scoped(
+    obj: &serde_json::Map<String, Value>,
+    env: &ActionEnv,
+    scope: ActionRefScope<'_>,
+) -> AiResult<()> {
+    if scope == ActionRefScope::Skip {
+        return Ok(());
+    }
     for field in ACTION_FIELDS {
         let items = json_array(obj, field);
         for (i, item) in items.iter().enumerate() {
-            let position = i + 1;
-            match action_type(item)? {
-                REF_TYPE => {
-                    let id = item
-                        .get("library_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if id.is_empty() {
-                        return Err(AiError::Invalid(format!(
-                            "{field} action #{position} is a script library reference but is missing library_id. {ACTION_SHAPE_HINT}"
-                        )));
-                    }
-                    match &env.library_ids {
-                        Some(ids) if ids.iter().any(|k| k == id) => {}
-                        Some(ids) => {
-                            return Err(AiError::Invalid(format!(
-                                "{field} action #{position} references a nonexistent script library item `{id}`. {}",
-                                library_hint(ids)
-                            )));
-                        }
-                        None => {
-                            return Err(AiError::Invalid(format!(
-                                "{field} action #{position} uses a script library reference, but the current context forbids referencing library items: \
-                                 write the full action inline instead. {ACTION_SHAPE_HINT}"
-                            )));
-                        }
-                    }
+            let checked = match scope {
+                ActionRefScope::All => true,
+                ActionRefScope::Fields(fields) => fields.contains(field),
+                ActionRefScope::Only(positions) => {
+                    positions.iter().any(|(f, idx)| *f == *field && *idx == i)
                 }
-                "db" => {
-                    if let Some(known) = &env.datasource_ids {
-                        let ds = item
-                            .get("datasource")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        if !known.iter().any(|k| k == ds) {
-                            return Err(AiError::Invalid(format!(
-                                "{field} db action #{position} references a nonexistent datasource `{ds}`. {}",
-                                datasource_hint(known)
-                            )));
-                        }
-                    }
-                }
-                _ => {}
+                ActionRefScope::Skip => false,
+            };
+            if !checked {
+                continue;
+            }
+            if let Some(issue) = action_ref_issue(item, env)? {
+                return Err(AiError::Invalid(format!("{field}[{i}] {issue}")));
             }
         }
     }
     Ok(())
+}
+
+/// Pre-existing actions whose external references do not resolve (legacy data).
+///
+/// Writes that leave them untouched are allowed through (see [`ActionRefScope`]), but the problem is not hidden:
+/// these warnings let the model tell the user to repair or delete the action in the interface module.
+pub fn action_ref_warnings(obj: &serde_json::Map<String, Value>, env: &ActionEnv) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in ACTION_FIELDS {
+        for (i, item) in json_array(obj, field).iter().enumerate() {
+            if let Ok(Some(issue)) = action_ref_issue(item, env) {
+                out.push(format!("{field}[{i}] {issue}"));
+            }
+        }
+    }
+    out
+}
+
+/// One action's external-reference problem (`None` = fine).
+///
+/// Indices in the wording are **zero-based**, the same as `get_request`'s arrays and the `index` argument of
+/// `update_action` / `delete_action` / `move_action`; a one-based `#n` here made the model delete the wrong neighbour.
+fn action_ref_issue(item: &Value, env: &ActionEnv) -> AiResult<Option<String>> {
+    match action_type(item)? {
+        REF_TYPE => {
+            let id = item
+                .get("library_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return Ok(Some(format!(
+                    "is a script library reference but is missing library_id. {ACTION_SHAPE_HINT}"
+                )));
+            }
+            match &env.library_ids {
+                Some(ids) if ids.iter().any(|k| k == id) => Ok(None),
+                Some(ids) => Ok(Some(format!(
+                    "references a nonexistent script library item `{id}`. {}",
+                    library_hint(ids)
+                ))),
+                None => Ok(Some(format!(
+                    "uses a script library reference, but the current context forbids referencing library items:                      write the full action inline instead. {ACTION_SHAPE_HINT}"
+                ))),
+            }
+        }
+        "db" => {
+            if let Some(known) = &env.datasource_ids {
+                let ds = item
+                    .get("datasource")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !known.iter().any(|k| k == ds) {
+                    return Ok(Some(format!(
+                        "is a db action whose datasource `{ds}` does not exist. {}",
+                        datasource_hint(known)
+                    )));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Perform one action-level edit on the request JSON.
@@ -556,7 +620,11 @@ fn library_hint(ids: &[String]) -> String {
 
 fn datasource_hint(ids: &[String]) -> String {
     if ids.is_empty() {
-        "The current workspace has no datasource yet: add one in the \"Data Sources\" module before creating db actions.".into()
+        // Be explicit that this is not something the assistant can fix on its own: there is no tool to create
+        // datasources (connections need credentials typed by the user in the interface).
+        "The current workspace has no datasource yet, and the assistant cannot create one: ask the user to add a datasource \
+         in the \"Data Sources\" module, or delete / rewrite the db action instead."
+            .into()
     } else {
         let shown: Vec<&str> = ids.iter().take(10).map(String::as_str).collect();
         format!(
@@ -800,6 +868,18 @@ pub fn normalize_request(value: &Value) -> AiResult<ApiRequest> {
 ///
 /// The host (Tauri) should always use this version: only it knows which library items and data sources exist in the current workspace.
 pub fn normalize_request_with_env(value: &Value, env: &ActionEnv) -> AiResult<ApiRequest> {
+    normalize_request_with_env_scope(value, env, ActionRefScope::All)
+}
+
+/// Same as [`normalize_request_with_env`], but only checks the external references at the given [`ActionRefScope`].
+///
+/// Used by edits: `update_action` / `insert_action` check just the action they touched, `delete_action` / `move_action`
+/// check nothing, and `update_request` checks everything only when the patch resends an action field.
+pub fn normalize_request_with_env_scope(
+    value: &Value,
+    env: &ActionEnv,
+    scope: ActionRefScope<'_>,
+) -> AiResult<ApiRequest> {
     let mut obj = value
         .as_object()
         .cloned()
@@ -842,7 +922,7 @@ pub fn normalize_request_with_env(value: &Value, env: &ActionEnv) -> AiResult<Ap
     // First canonicalize the action lists into "the one the engine actually executes" (with the built-in anchor and legacy script fields merged in),
     // then run request-level validation: this way the indices the model gives always match the indices at execution time.
     canonicalize_actions(&mut obj)?;
-    validate_action_env(&obj, env)?;
+    validate_action_env_scoped(&obj, env, scope)?;
     normalize_assertions(&mut obj)?;
     if protocol == "http" {
         infer_body_mode(&mut obj);
@@ -1877,6 +1957,65 @@ mod tests {
 
     /// A database action's `datasource` must really exist: an invented id blows up only at run time, and the user sees
     /// "query failed" rather than "the id was wrong".
+    /// A legacy db action whose datasource no longer exists (e.g. empty string) must not block edits that do not
+    /// touch it: the model has no tool to create datasources, so a request carrying one used to be unwritable in any
+    /// way (update_request / insert_action / delete_action all failed on the same stored action).
+    #[test]
+    fn legacy_bad_action_ref_only_blocks_the_scope_it_belongs_to() {
+        let env = ActionEnv::new(Vec::new(), Vec::new());
+        let body = json!({
+            "name": "login c", "method": "POST", "url": "https://x/login",
+            "preActions": [
+                { "type": "interpolate" },
+                { "type": "db", "datasource": "", "sql": "SELECT 1" }
+            ]
+        });
+
+        // Full check (create_request, or a patch that resends the whole list) still rejects it - and names the
+        // **zero-based** index of the canonical list, the same index get_request / delete_action use.
+        let err = normalize_request_with_env(&body, &env)
+            .expect_err("a fresh write carrying a broken db action must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("preActions[1]"), "{msg}");
+        assert!(msg.contains("datasource"), "{msg}");
+
+        // Edits that touch only another action pass.
+        normalize_request_with_env_scope(&body, &env, ActionRefScope::Only(&[("preActions", 0)]))
+            .expect(
+                "an edit to the interpolation anchor must not be blocked by a legacy db action",
+            );
+
+        // Edits that resend another field pass; resending the broken field is still rejected.
+        normalize_request_with_env_scope(&body, &env, ActionRefScope::Fields(&["postActions"]))
+            .expect("a patch that only deals with postActions must not be blocked");
+        assert!(normalize_request_with_env_scope(
+            &body,
+            &env,
+            ActionRefScope::Fields(&["preActions"])
+        )
+        .is_err());
+
+        // Edits that cannot introduce a reference (delete / move) pass, so the broken action can be deleted.
+        normalize_request_with_env_scope(&body, &env, ActionRefScope::Skip).expect(
+            "delete_action / move_action must be able to run on a request with a legacy bad action",
+        );
+
+        // Deleting the bad action clears the warning.
+        let mut fixed = body.clone();
+        edit_actions(&mut fixed, ActionList::Pre, ActionOp::Delete { index: 1 })
+            .expect("delete the bad action");
+        let obj = fixed.as_object().unwrap();
+        assert!(action_ref_warnings(obj, &env).is_empty());
+        normalize_request_with_env_scope(&fixed, &env, ActionRefScope::All)
+            .expect("after deleting the bad action the request is valid again");
+
+        // Warning wording: zero-based index and the missing datasource value, so the model can report it precisely.
+        let warnings = action_ref_warnings(body.as_object().unwrap(), &env);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("preActions[1]"), "{warnings:?}");
+        assert!(warnings[0].contains("no datasource yet"), "{warnings:?}");
+    }
+
     #[test]
     fn db_action_datasource_is_validated() {
         let env = ActionEnv::new(vec!["ds-mysql".into()], Vec::new());
