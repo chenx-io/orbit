@@ -71,6 +71,8 @@ export interface RequestSlice {
     | "mock";
 
   addRequest: (partial?: Partial<HttpRequest>, protocol?: string) => string;
+  /** Commit every unsaved draft into the saved requests (call before exporting so drafts are not missed) */
+  flushDrafts: () => void;
   updateRequest: (id: string, updates: Partial<ApiRequest>) => void;
   updateDraft: (
     id: string,
@@ -247,6 +249,15 @@ export const createRequestSlice: StateCreator<
     set((s) => ({ requests: { ...s.requests, [id]: req } }));
     void saveNow();
     return id;
+  },
+  flushDrafts: () => {
+    if (Object.keys(get().drafts).length === 0) return;
+    set((s) => ({
+      requests: { ...s.requests, ...s.drafts },
+      drafts: {},
+      dirty: {},
+      tabs: s.tabs.map((t) => ({ ...t, dirty: false })),
+    }));
   },
   updateRequest: (id, updates) => {
     set((s) => {

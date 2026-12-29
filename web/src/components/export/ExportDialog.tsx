@@ -35,6 +35,8 @@ import {
   type ExportPreviewResult,
 } from "@/lib/bridge";
 import { isTauri } from "@/lib/bridge";
+import { saveNow } from "@/lib/persistence";
+import { useAppStore } from "@/store/useStore";
 import type { DataModel } from "@/data/types";
 import { ExportPreviewView } from "./ExportPreviewView";
 
@@ -70,6 +72,7 @@ export function ExportDialog({
   itemId,
 }: ExportDialogProps) {
   const { t } = useT();
+  const flushDrafts = useAppStore((s) => s.flushDrafts);
   const [spec, setSpec] = useState<ExportSpec>("openapi");
   const [format, setFormat] = useState<ExportFileFormat>("json");
   const [busy, setBusy] = useState(false);
@@ -82,6 +85,9 @@ export function ExportDialog({
     if (items.length === 0) return;
     setPreviewLoading(true);
     try {
+      // Export reads the backend's persisted snapshot: commit drafts and wait for the save first.
+      flushDrafts();
+      await saveNow();
       const result = await previewExport(spec, title, collectionId, itemId);
       setPreview(result);
     } catch (e) {
@@ -102,6 +108,9 @@ export function ExportDialog({
     if (items.length === 0) return;
     setBusy(true);
     try {
+      // Export reads the backend's persisted snapshot: commit drafts and wait for the save first.
+      flushDrafts();
+      await saveNow();
       // The frontend only passes the "export scope"; the backend (orbit-data) collects data, assembles the ApiSpec and generates the document
       const json = await exportCollection(spec, title, collectionId, itemId);
       const content =

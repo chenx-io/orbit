@@ -400,6 +400,15 @@ fn export_import_restores_complete_endpoint_and_global_variables() {
         );
 
         // Flat preview fields used by the import dialog also reflect the exact definition.
+        assert_eq!(
+            ep.headers.get("Content-Type").map(String::as_str),
+            Some("application/json; charset=utf-8"),
+            "{format} headers changed"
+        );
+        assert!(
+            !ep.headers.contains_key("X-Disabled"),
+            "{format} disabled header leaked"
+        );
         assert_eq!(ep.body, expected_request.body, "{format} body changed");
         assert_eq!(
             ep.pre_script,

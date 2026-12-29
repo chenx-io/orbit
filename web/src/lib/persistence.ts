@@ -620,8 +620,8 @@ export interface PersistenceService {
 let activeService: PersistenceService | null = null;
 
 /** Immediate-save entry point for the global shortcut (Ctrl+S) */
-export function saveNow(): void {
-  void activeService?.saveNow();
+export function saveNow(): Promise<void> {
+  return activeService?.saveNow() ?? Promise.resolve();
 }
 
 /** Get the current persistence service (used by UI such as the Data Management panel); null before initialization */

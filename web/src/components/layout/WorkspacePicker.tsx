@@ -44,6 +44,7 @@ import { useAppStore } from "@/store/useStore";
 import { useT } from "@/lib/i18n";
 import { toast } from "sonner";
 import { defaultFileName, type ExportSpec } from "@/lib/exporters";
+import { saveNow } from "@/lib/persistence";
 import { sniffImportFormat } from "@/lib/importSniff";
 import {
   exportCollection,
@@ -159,10 +160,14 @@ export function WorkspacePicker() {
     setActiveWorkspace(id);
   };
 
+  const flushDrafts = useAppStore((s) => s.flushDrafts);
+
   const doWorkspaceExport = async () => {
     if (!exportWs) return;
     setExporting(true);
     try {
+      flushDrafts();
+      await saveNow();
       const ws = workspaces.find((w) => w.id === exportWs);
       const json = await exportCollection(
         exportSpec,
@@ -214,6 +219,8 @@ export function WorkspacePicker() {
     if (!exportWs) return;
     setExportPreviewLoading(true);
     try {
+      flushDrafts();
+      await saveNow();
       const ws = workspaces.find((w) => w.id === exportWs);
       const result = await previewExport(
         exportSpec,
