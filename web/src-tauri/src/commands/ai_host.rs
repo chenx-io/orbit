@@ -567,25 +567,46 @@ impl TauriToolHost {
         )
     }
 
-    /// Count how many requests reference this library entry (to tell the user the impact before deleting / updating).
-    fn template_usages(&self, template_id: &str) -> usize {
-        self.request_owners()
+    /// Names of the requests referencing this library entry (the blast radius of an update / deletion).
+    /// Workspace-scoped through `request_owners`, so refs living in other workspaces are not reported.
+    fn template_usage_names(&self, template_id: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .request_owners()
             .keys()
-            .filter(|id| {
-                self.data.request(id).is_some_and(|req| {
-                    req.pre_resolve_actions()
-                        .iter()
-                        .chain(req.pre_actions())
-                        .chain(req.post_actions())
-                        .any(|a| {
-                            matches!(
-                                a,
-                                RequestAction::Ref { library_id, .. } if library_id == template_id
-                            )
-                        })
-                })
+            .filter_map(|id| {
+                let req = self.data.request(id)?;
+                let used = req
+                    .pre_resolve_actions()
+                    .iter()
+                    .chain(req.pre_actions())
+                    .chain(req.post_actions())
+                    .any(|a| {
+                        matches!(
+                            a,
+                            RequestAction::Ref { library_id, .. } if library_id == template_id
+                        )
+                    });
+                used.then(|| req.name().to_string())
             })
-            .count()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Short list of referencing request names for a change card / summary (keeps the model-side text small).
+    fn template_usage_hint(&self, template_id: &str) -> (usize, String) {
+        let names = self.template_usage_names(template_id);
+        let shown: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
+        let mut hint = shown.join(", ");
+        if names.len() > shown.len() {
+            hint.push_str(&format!(", +{} more", names.len() - shown.len()));
+        }
+        (names.len(), hint)
+    }
+
+    fn template_usages(&self, template_id: &str) -> usize {
+        self.template_usage_names(template_id).len()
     }
 
     /// `list_action_templates` response body: id / name / description / kind / full action / reference count.
@@ -953,10 +974,26 @@ impl TauriToolHost {
                 } else {
                     "Create"
                 };
+                // Updating an entry changes the expanded action in every referencing request at once:
+                // put the blast radius on the change card, not just in the tool description.
+                let (usage_count, usage_hint) = template_id
+                    .as_ref()
+                    .map(|id| self.template_usage_hint(id))
+                    .unwrap_or((0, String::new()));
+                let target = if usage_count > 0 {
+                    format!(
+                        "Script library (workspace {}; affects {} request(s): {})",
+                        self.workspace_name(),
+                        usage_count,
+                        usage_hint
+                    )
+                } else {
+                    format!("Script library (workspace {})", self.workspace_name())
+                };
                 Prepared {
                     scope: "actionlib",
                     title: format!("{verb} script-library entry: {}", template.name),
-                    target: format!("Script library (workspace {})", self.workspace_name()),
+                    target,
                     action: ProposalAction::SaveActionTemplate {
                         template_id: template_id.clone(),
                     },
@@ -977,11 +1014,16 @@ impl TauriToolHost {
                             format!("library entry {id} does not exist (use list_action_templates to get a real id)"),
                         )
                     })?;
-                let usages = self.template_usages(&id);
+                let (usages, usage_hint) = self.template_usage_hint(&id);
+                let target = if usages > 0 {
+                    format!("Script library ({usages} request(s) referencing it: {usage_hint})")
+                } else {
+                    "Script library (no referencing requests)".to_string()
+                };
                 Prepared {
                     scope: "actionlib",
                     title: format!("Delete script-library entry: {}", existing.name),
-                    target: format!("Script library ({usages} requests referencing it)"),
+                    target,
                     action: ProposalAction::DeleteActionTemplate {
                         template_id: id.clone(),
                     },
@@ -3483,6 +3525,34 @@ impl ToolHost for TauriToolHost {
                         ));
                     }
                 }
+                // Library entries are workspace-wide: updating one changes the expanded action in every
+                // referencing request at once, deleting one leaves dangling refs. Name the affected requests
+                // so the model reports the blast radius instead of a clean-looking "Applied".
+                let library_id = match &prepared.action {
+                    ProposalAction::SaveActionTemplate {
+                        template_id: Some(id),
+                    } => Some(id.as_str()),
+                    ProposalAction::DeleteActionTemplate { template_id } => Some(template_id.as_str()),
+                    _ => None,
+                };
+                if let Some(id) = library_id {
+                    let (count, hint) = self.template_usage_hint(id);
+                    if count > 0 {
+                        if matches!(
+                            &prepared.action,
+                            ProposalAction::DeleteActionTemplate { .. }
+                        ) {
+                            summary.push_str(&format!(
+                                "\nNote: {count} request(s) still reference this deleted library item ({hint}), leaving dangling refs that log an error at execution. \
+                                 Repair them with edit_action (op=update/delete), or create a replacement item and re-point the refs."
+                            ));
+                        } else {
+                            summary.push_str(&format!(
+                                "\nNote: this update immediately affects {count} referencing request(s) ({hint}); verify those requests and tell the user about the blast radius."
+                            ));
+                        }
+                    }
+                }
                 let proposal = Proposal::new(
                     name,
                     prepared.title.clone(),
@@ -4359,6 +4429,101 @@ mod tests {
     /// A patch that resends `preActions` (JSON Merge Patch replaces arrays wholesale) repeats the stored entries
     /// verbatim; the legacy bad db action among them is not the model's output and must not re-block the write —
     /// otherwise "append one action by resending the list" fails with the same incident error all over again.
+    #[tokio::test]
+    async fn library_writes_report_the_referencing_requests() {
+        let dir = std::env::temp_dir().join(format!("orbit-ai-lib-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: Arc::new(orbit_datasource::DataSourceRegistry::new()),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        let col = host
+            .call("create_collection", &json!({ "name": "Demo" }))
+            .await
+            .unwrap();
+        let col_id = col.payload["id"].as_str().unwrap().to_string();
+        let tpl = host
+            .call(
+                "save_action_template",
+                &json!({ "name": "signing", "action": { "type": "script", "code": "sign();" } }),
+            )
+            .await
+            .unwrap();
+        let tpl_id = tpl.payload["id"].as_str().unwrap().to_string();
+        host.call(
+            "create_request",
+            &json!({
+                "collectionId": col_id,
+                "request": {
+                    "name": "登录", "method": "POST", "url": "https://x/login",
+                    "preActions": [{ "type": "interpolate" }, { "type": "ref", "library_id": tpl_id }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.template_usage_names(&tpl_id),
+            vec!["登录".to_string()]
+        );
+
+        // Updating an entry changes every referencing request at once: say so on the card and to the model.
+        let out = host
+            .call(
+                "save_action_template",
+                &json!({
+                    "templateId": tpl_id,
+                    "name": "signing v2",
+                    "action": { "type": "script", "code": "signV2();" }
+                }),
+            )
+            .await
+            .unwrap();
+        let proposal = serde_json::to_value(out.proposal.as_ref().unwrap())
+            .unwrap()
+            .to_string();
+        assert!(proposal.contains("affects 1 request(s)"), "{proposal}");
+        assert!(proposal.contains("登录"), "{proposal}");
+        assert!(
+            out.summary.contains("immediately affects 1 referencing request(s)"),
+            "{}",
+            out.summary
+        );
+        assert!(out.summary.contains("登录"), "{}", out.summary);
+
+        // Deleting leaves dangling refs: report them with an actionable repair path.
+        let out = host
+            .call("delete_action_template", &json!({ "templateId": tpl_id }))
+            .await
+            .unwrap();
+        let proposal = serde_json::to_value(out.proposal.as_ref().unwrap())
+            .unwrap()
+            .to_string();
+        assert!(proposal.contains("1 request(s) referencing it"), "{proposal}");
+        assert!(out.summary.contains("dangling refs"), "{}", out.summary);
+        assert!(out.summary.contains("edit_action"), "{}", out.summary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn update_request_resending_actions_checks_only_new_entries() {
         let dir = std::env::temp_dir().join(format!("orbit-ai-resend-{}", uuid::Uuid::new_v4()));

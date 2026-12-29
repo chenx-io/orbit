@@ -76,7 +76,7 @@ retry?:{interval_ms?:200,max_attempts?:3,timeout_ms?:5000},name?,enabled?};\
 script library ref {type:\"ref\",library_id:\"library item id\",name?:\"optional alias\",enabled?} (edit the item -> all references take effect immediately);\
 built-in interpolation node {type:\"interpolate\"} (always present and unique; cannot be added / edited / deleted / moved).";
 
-/// Indexing and timing notes for action lists (shared by the four action-level tools).
+/// Indexing and timing notes for action lists (shared by the action-level tool `edit_action`).
 const ACTION_LIST_SHAPE: &str = "list=\"pre\" = pre-request action list (one ordered list, order = execution order, containing the built-in interpolation node: \
 actions before it = **pre-interpolation**, after it = **post-interpolation**), list=\"post\" = post-response action list (runs after the response arrives).\
 index **starts at 0** and must be an index into the **current** list - read first with get_request (it returns the exact execution order,\

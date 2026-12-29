@@ -477,7 +477,7 @@ fn zh() -> String {
 它写入的内容不会再被插值）。\
 改**单个**动作用 `edit_action`（`op` = `update` / `insert` / `delete` / `move`）\
 （`list` + `index` 定位，先用 `get_request` 拿到下标），**不要整表重发 `preActions`**；\
-要复用公共脚本可以引用脚本库库项 `{\"type\":\"ref\",\"library_id\":\"…\"}`\
+要复用公共脚本可以引用脚本库条目 `{\"type\":\"ref\",\"library_id\":\"…\"}`\
 （id 先用 `list_action_templates` 取；改库项 → 所有引用处一起生效）。\n\n");
 
     out.push_str("### 2. 动态值（真实目录，共 ");
