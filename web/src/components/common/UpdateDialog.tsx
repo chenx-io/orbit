@@ -151,17 +151,23 @@ export function UpdateDialog() {
           <ArrowUpCircle className="h-4 w-4 text-primary" />
           {format("update.availableTitle", release.version)}
         </div>
-        {release.notes.trim() && (
+        {release.notes.trim() ? (
           <div className="max-h-52 overflow-y-auto rounded-md border border-border bg-muted/30 p-3">
             <Markdown
               text={release.notes}
               className="text-xs leading-relaxed"
             />
           </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {t("update.notesUnavailable")}
+          </p>
         )}
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
           <span className="truncate font-mono">{release.assetName}</span>
-          <span className="shrink-0">{formatBytes(release.assetSize)}</span>
+          {release.assetSize > 0 && (
+            <span className="shrink-0">{formatBytes(release.assetSize)}</span>
+          )}
         </div>
         <Button size="sm" onClick={() => void startDownload()}>
           {t("update.download")}

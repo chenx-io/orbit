@@ -1926,6 +1926,7 @@ const zh: Record<string, string> = {
   "update.checking": "正在检查更新…",
   "update.upToDate": "已是最新版本",
   "update.availableTitle": "发现新版本 v{0}",
+  "update.notesUnavailable": "暂未获取到发布说明，可前往 GitHub 发布页查看详情",
   "update.download": "下载更新",
   "update.downloading": "正在下载 v{0}…",
   "update.downloadedTitle": "新版本 v{0} 已下载完成",

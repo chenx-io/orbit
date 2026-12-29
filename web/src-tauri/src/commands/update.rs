@@ -30,6 +30,8 @@ use crate::state::AppState;
 /// GitHub repository that hosts releases (`install.sh` / Cargo.toml use the same).
 pub const REPO: &str = "chenx-io/orbit";
 const API_LATEST_URL: &str = "https://api.github.com/repos/chenx-io/orbit/releases/latest";
+/// Public release page worth a 302 to the latest tag; not subject to the API's unauthenticated rate limit.
+const RELEASE_LATEST_URL: &str = "https://github.com/chenx-io/orbit/releases/latest";
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/chenx-io/orbit/releases/download";
 
 /// Default auto-check interval: every 6 hours.
@@ -430,6 +432,97 @@ fn evaluate_release(
     }))
 }
 
+/// Extract the release tag from a `releases/latest` redirect target (`.../releases/tag/<tag>`).
+fn parse_tag_from_location(location: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let index = location.find(marker)?;
+    let rest = &location[index + marker.len()..];
+    let tag = rest.split(['/', '?', '#']).next()?.trim();
+    if tag.is_empty() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Fallback for a directly served release page: take the first `/releases/tag/<tag>` link in the HTML.
+fn parse_tag_from_html(html: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let index = html.find(marker)?;
+    let rest = &html[index + marker.len()..];
+    let tag: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .collect();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+/// Release asset name for a platform/arch, following the naming the release workflow publishes.
+///
+/// Only used when the API is unavailable (e.g. rate-limited); the API path selects from the real asset list.
+fn asset_name_for(target: TargetOs, arch: &str, version: &str) -> Option<String> {
+    match target {
+        TargetOs::Windows => (arch == "x86_64").then(|| format!("Orbit_{version}_x64-setup.exe")),
+        // The macOS bundle archive is arch-agnostic (built on the arm64 runner)
+        TargetOs::MacOs => Some("Orbit.app.tar.gz".to_string()),
+        TargetOs::LinuxDeb => match arch {
+            "x86_64" => Some(format!("Orbit_{version}_amd64.deb")),
+            "aarch64" => Some(format!("Orbit_{version}_arm64.deb")),
+            _ => None,
+        },
+        TargetOs::LinuxRpm => match arch {
+            "x86_64" => Some(format!("Orbit-{version}-1.x86_64.rpm")),
+            "aarch64" => Some(format!("Orbit-{version}-1.aarch64.rpm")),
+            _ => None,
+        },
+    }
+}
+
+/// Build the update target from the redirect tag alone (no release notes, no asset sizes).
+fn evaluate_from_tag(
+    tag: &str,
+    current_version: &str,
+    target: Option<TargetOs>,
+    arch: &str,
+    download_base: &str,
+) -> Result<Option<AvailableUpdate>, String> {
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if !is_newer(&version, current_version)? {
+        return Ok(None);
+    }
+    let html_url = format!("https://github.com/{REPO}/releases/tag/{tag}");
+    let Some(target) = target else {
+        return Err(format!(
+            "发现新版本 {version}，但无法识别当前平台的安装包格式，请到 {html_url} 手动下载"
+        ));
+    };
+    let Some(asset_name) = asset_name_for(target, arch, &version) else {
+        return Err(format!(
+            "新版本 {version} 没有适配当前平台（{} / {}）的安装包，请到 {html_url} 手动下载",
+            target.label(),
+            arch
+        ));
+    };
+    let base = format!("{download_base}/{tag}");
+    Ok(Some(AvailableUpdate {
+        info: ReleaseInfo {
+            version,
+            tag: tag.to_string(),
+            // The release notes come from the API; without it the dialog links to the release page instead
+            notes: String::new(),
+            published_at: None,
+            html_url,
+            asset_size: 0,
+            asset_name: asset_name.clone(),
+        },
+        asset_url: format!("{base}/{asset_name}"),
+        checksums_url: format!("{base}/SHA256SUMS"),
+    }))
+}
+
 /// Find the expected SHA256 for `asset_name` in a `SHA256SUMS` body (`<hex>  <path>` per line).
 ///
 /// The release workflow hashes files from the nested artifact directories, so paths look like
@@ -494,9 +587,16 @@ pub struct UpdateState {
     /// Serializes checks so a manual click and the auto loop never interleave.
     check_gate: Arc<tokio::sync::Mutex<()>>,
     client: reqwest::Client,
+    /// Client that does **not** follow redirects: used to read the `Location` header of the release page
+    /// (the download client must follow redirects to GitHub's asset host).
+    tag_client: reqwest::Client,
     current_version: String,
     /// Release API endpoint (overridable in tests).
     api_url: String,
+    /// `releases/latest` page endpoint (overridable in tests).
+    release_latest_url: String,
+    /// Base URL for release asset downloads (overridable in tests; used when the API is unavailable).
+    download_base: String,
 }
 
 impl UpdateState {
@@ -508,9 +608,16 @@ impl UpdateState {
             .and_then(|text| serde_json::from_str::<UpdateSettings>(&text).ok())
             .unwrap_or_default();
         settings.normalize();
+        let agent = format!("Orbit/{}", env!("CARGO_PKG_VERSION"));
         let client = reqwest::Client::builder()
-            .user_agent(format!("Orbit/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(&agent)
             .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let tag_client = reqwest::Client::builder()
+            .user_agent(&agent)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -521,8 +628,11 @@ impl UpdateState {
             notify: Arc::new(tokio::sync::Notify::new()),
             check_gate: Arc::new(tokio::sync::Mutex::new(())),
             client,
+            tag_client,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             api_url: API_LATEST_URL.to_string(),
+            release_latest_url: RELEASE_LATEST_URL.to_string(),
+            download_base: RELEASE_DOWNLOAD_BASE.to_string(),
         }
     }
 
@@ -647,6 +757,78 @@ impl UpdateState {
     }
 
     async fn fetch_and_evaluate(&self) -> Result<Option<AvailableUpdate>, String> {
+        // 1. Latest tag from the release page redirect. This endpoint is NOT governed by the API rate limit
+        //    (60 unauthenticated requests/hour per IP), so routine checks never spend API quota.
+        let tag = self.fetch_latest_tag().await?;
+        let version = tag.trim_start_matches(['v', 'V']).to_string();
+        if !is_newer(&version, &self.current_version)? {
+            return Ok(None);
+        }
+        let target = current_target();
+        let arch = std::env::consts::ARCH;
+        // 2. A newer release exists: fetch release notes / asset list from the API when available.
+        //    A rate-limited or failing API call must not block the update - fall through to the release
+        //    naming convention (same asset names the workflow publishes).
+        match self.fetch_release_payload().await {
+            Ok(payload) => match evaluate_release(payload, &self.current_version, target, arch) {
+                Ok(Some(found)) => return Ok(Some(found)),
+                // API lagging behind the redirect (or a draft): decide from the tag itself
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            },
+            Err(reason) => {
+                tracing::warn!(
+                    "[update] release API unavailable ({reason}); deriving the asset from the release page"
+                );
+            }
+        }
+        evaluate_from_tag(
+            &tag,
+            &self.current_version,
+            target,
+            arch,
+            &self.download_base,
+        )
+    }
+
+    /// Resolve the latest release tag from `https://github.com/<repo>/releases/latest`.
+    ///
+    /// Uses a no-redirect client and reads the `Location: .../releases/tag/<tag>` header; falls back to
+    /// scanning the HTML when the page is served directly. This web endpoint is not API-rate-limited.
+    async fn fetch_latest_tag(&self) -> Result<String, String> {
+        let resp = self
+            .tag_client
+            .get(&self.release_latest_url)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("无法连接更新服务（请检查网络）：{e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            if let Some(tag) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_tag_from_location)
+            {
+                return Ok(tag);
+            }
+            return Err(format!("更新服务返回 {status}，但无法解析最新版本地址"));
+        }
+        if status.is_success() {
+            let html = resp.text().await.unwrap_or_default();
+            return parse_tag_from_html(&html)
+                .ok_or_else(|| "无法从发布页面解析最新版本号".to_string());
+        }
+        Err(format!("更新服务返回 {status}，请稍后重试"))
+    }
+
+    /// Fetch the GitHub Releases API payload (release notes, asset names / sizes / URLs).
+    async fn fetch_release_payload(&self) -> Result<ReleasePayload, String> {
         let resp = self
             .client
             .get(&self.api_url)
@@ -671,13 +853,7 @@ impl UpdateState {
         }
         let json: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("更新信息格式无法解析：{e}"))?;
-        let payload = parse_release(&json)?;
-        evaluate_release(
-            payload,
-            &self.current_version,
-            current_target(),
-            std::env::consts::ARCH,
-        )
+        parse_release(&json)
     }
 
     /// Start downloading the available update in the background (progress is polled through `view`).
@@ -1479,8 +1655,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One canned response of the fake GitHub server.
+    struct Res {
+        status: &'static str,
+        location: Option<String>,
+        body: Vec<u8>,
+    }
+
+    fn res_ok(body: Vec<u8>) -> Res {
+        Res {
+            status: "200 OK",
+            location: None,
+            body,
+        }
+    }
+
+    fn res_redirect(location: &str) -> Res {
+        Res {
+            status: "302 Found",
+            location: Some(location.to_string()),
+            body: Vec::new(),
+        }
+    }
+
     /// Serve the given routes over plain HTTP/1.1 (one request per connection, enough for the updater).
-    fn serve(listener: TcpListener, routes: Vec<(String, Vec<u8>)>) {
+    fn serve(listener: TcpListener, routes: Vec<(String, Res)>) {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -1493,14 +1692,19 @@ mod tests {
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/")
                     .to_string();
-                let (status, body) = match routes.iter().find(|(p, _)| *p == path) {
-                    Some((_, body)) => ("200 OK", body.clone()),
-                    None => ("404 Not Found", b"{}".to_vec()),
+                let (status, location, body) = match routes.iter().find(|(p, _)| *p == path) {
+                    Some((_, res)) => (res.status, res.location.clone(), res.body.clone()),
+                    None => ("404 Not Found", None, b"{}".to_vec()),
                 };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
+                let head = match location {
+                    Some(loc) => format!(
+                        "HTTP/1.1 {status}\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    None => format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    ),
+                };
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
@@ -1508,17 +1712,31 @@ mod tests {
         });
     }
 
-    /// Build a fake release server: `/releases/latest`, `/SHA256SUMS` (all assets with `digest`), `/asset/<name>`.
-    fn fake_release_server(payload: &[u8], digest: &str) -> SocketAddr {
+    /// All installer asset names the release workflow publishes for v9.9.9.
+    fn all_asset_names() -> Vec<String> {
+        [
+            asset_name_for(TargetOs::MacOs, "aarch64", "9.9.9"),
+            asset_name_for(TargetOs::Windows, "x86_64", "9.9.9"),
+            asset_name_for(TargetOs::LinuxDeb, "x86_64", "9.9.9"),
+            asset_name_for(TargetOs::LinuxDeb, "aarch64", "9.9.9"),
+            asset_name_for(TargetOs::LinuxRpm, "x86_64", "9.9.9"),
+            asset_name_for(TargetOs::LinuxRpm, "aarch64", "9.9.9"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Build a fake GitHub server:
+    /// - `/tag/latest` → 302 to `.../releases/tag/v9.9.9` (the rate-limit-free release page check)
+    /// - `/releases/latest` → API payload (or a 403 rate-limit error when `rate_limited`)
+    /// - `/SHA256SUMS`, `/asset/<name>` (API-provided URLs), `/dl/v9.9.9/<name>` and `/dl/v9.9.9/SHA256SUMS`
+    ///   (URLs derived from the tag when the API is unavailable)
+    fn fake_release_server(payload: &[u8], digest: &str, rate_limited: bool) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
-        let names = [
-            "Orbit.app.tar.gz",
-            "Orbit_9.9.9_x64-setup.exe",
-            "Orbit_9.9.9_amd64.deb",
-            "Orbit-9.9.9-1.x86_64.rpm",
-        ];
+        let names = all_asset_names();
         let release = json!({
             "tag_name": "v9.9.9",
             "body": "notes",
@@ -1539,29 +1757,59 @@ mod tests {
             .iter()
             .map(|n| format!("{digest}  {n}\n"))
             .collect::<String>();
-        let mut routes: Vec<(String, Vec<u8>)> = vec![
+        let mut routes: Vec<(String, Res)> = vec![
+            (
+                "/tag/latest".to_string(),
+                res_redirect(&format!(
+                    "https://github.com/{REPO}/releases/tag/v9.9.9"
+                )),
+            ),
             (
                 "/releases/latest".to_string(),
-                serde_json::to_vec(&release).unwrap(),
+                if rate_limited {
+                    Res {
+                        status: "403 Forbidden",
+                        location: None,
+                        body: br#"{"message":"API rate limit exceeded for 127.0.0.1."}"#.to_vec(),
+                    }
+                } else {
+                    res_ok(serde_json::to_vec(&release).unwrap())
+                },
             ),
-            ("/SHA256SUMS".to_string(), sums.into_bytes()),
+            ("/SHA256SUMS".to_string(), res_ok(sums.clone().into_bytes())),
+            (
+                "/dl/v9.9.9/SHA256SUMS".to_string(),
+                res_ok(sums.into_bytes()),
+            ),
         ];
-        for name in names {
-            routes.push((format!("/asset/{name}"), payload.to_vec()));
+        for name in &names {
+            routes.push((format!("/asset/{name}"), res_ok(payload.to_vec())));
+            routes.push((
+                format!("/dl/v9.9.9/{name}"),
+                res_ok(payload.to_vec()),
+            ));
         }
         serve(listener, routes);
         addr
+    }
+
+    /// Update state pointed at a fake server (both the API and the release page / download base).
+    fn test_state(dir: &Path, addr: SocketAddr) -> UpdateState {
+        let mut state = UpdateState::new(dir);
+        state.api_url = format!("http://{addr}/releases/latest");
+        state.release_latest_url = format!("http://{addr}/tag/latest");
+        state.download_base = format!("http://{addr}/dl");
+        state.current_version = "0.1.0".into();
+        state
     }
 
     #[tokio::test]
     async fn check_finds_the_release_and_download_verifies_the_checksum() {
         let payload = b"fake-installer-bytes".to_vec();
         let digest = hex(&Sha256::digest(&payload));
-        let addr = fake_release_server(&payload, &digest);
+        let addr = fake_release_server(&payload, &digest, false);
         let dir = std::env::temp_dir().join(format!("orbit-update-flow-{}", uuid::Uuid::new_v4()));
-        let mut state = UpdateState::new(&dir);
-        state.api_url = format!("http://{addr}/releases/latest");
-        state.current_version = "0.1.0".into();
+        let mut state = test_state(&dir, addr);
 
         // The same release is no longer an update once we are on that version (run first: it shares the status)
         state.current_version = "9.9.9".into();
@@ -1576,11 +1824,13 @@ mod tests {
         assert_eq!(release.version, "9.9.9");
         assert_eq!(release.notes, "notes");
         assert!(
-            ["Orbit.app.tar.gz", "Orbit_9.9.9_x64-setup.exe", "Orbit_9.9.9_amd64.deb", "Orbit-9.9.9-1.x86_64.rpm"]
-                .contains(&release.asset_name.as_str()),
+            all_asset_names().contains(&release.asset_name),
             "unexpected asset {}",
             release.asset_name
         );
+        // The API path carries the release notes and the asset size
+        assert_eq!(release.notes, "notes");
+        assert_eq!(release.asset_size, payload.len() as u64);
         assert!(view.last_checked_at.is_some());
         assert_eq!(view.progress, None);
 
@@ -1666,11 +1916,9 @@ mod tests {
     fn download_starts_without_an_ambient_tokio_runtime() {
         let payload = b"fake-installer-bytes".to_vec();
         let digest = hex(&Sha256::digest(&payload));
-        let addr = fake_release_server(&payload, &digest);
+        let addr = fake_release_server(&payload, &digest, false);
         let dir = std::env::temp_dir().join(format!("orbit-update-sync-{}", uuid::Uuid::new_v4()));
-        let mut state = UpdateState::new(&dir);
-        state.api_url = format!("http://{addr}/releases/latest");
-        state.current_version = "0.1.0".into();
+        let state = test_state(&dir, addr);
 
         // A short-lived runtime only for the check; it is dropped before `start_download` below.
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1700,6 +1948,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn release_page_tag_parsing_and_asset_naming() {
+        // Redirect Location: absolute and relative forms
+        assert_eq!(
+            parse_tag_from_location("https://github.com/chenx-io/orbit/releases/tag/v0.1.4").as_deref(),
+            Some("v0.1.4")
+        );
+        assert_eq!(
+            parse_tag_from_location("/chenx-io/orbit/releases/tag/v1.2.3-rc.1?foo=1").as_deref(),
+            Some("v1.2.3-rc.1")
+        );
+        assert_eq!(parse_tag_from_location("https://github.com/chenx-io/orbit/releases"), None);
+        // Directly served page fallback
+        assert_eq!(
+            parse_tag_from_html("<a href=\"/chenx-io/orbit/releases/tag/v0.2.0\">x</a>").as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(parse_tag_from_html("<html>nothing here</html>"), None);
+
+        // Asset naming convention of the release workflow
+        assert_eq!(
+            asset_name_for(TargetOs::Windows, "x86_64", "0.1.4").as_deref(),
+            Some("Orbit_0.1.4_x64-setup.exe")
+        );
+        assert_eq!(asset_name_for(TargetOs::Windows, "aarch64", "0.1.4"), None);
+        assert_eq!(
+            asset_name_for(TargetOs::MacOs, "aarch64", "0.1.4").as_deref(),
+            Some("Orbit.app.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for(TargetOs::LinuxDeb, "x86_64", "0.1.4").as_deref(),
+            Some("Orbit_0.1.4_amd64.deb")
+        );
+        assert_eq!(
+            asset_name_for(TargetOs::LinuxDeb, "aarch64", "0.1.4").as_deref(),
+            Some("Orbit_0.1.4_arm64.deb")
+        );
+        assert_eq!(
+            asset_name_for(TargetOs::LinuxRpm, "x86_64", "0.1.4").as_deref(),
+            Some("Orbit-0.1.4-1.x86_64.rpm")
+        );
+        assert_eq!(
+            asset_name_for(TargetOs::LinuxRpm, "aarch64", "0.1.4").as_deref(),
+            Some("Orbit-0.1.4-1.aarch64.rpm")
+        );
+        assert_eq!(asset_name_for(TargetOs::LinuxDeb, "riscv64", "0.1.4"), None);
+
+        // Tag-only evaluation builds the download + checksum URLs without any API call
+        let update = evaluate_from_tag(
+            "v0.1.4",
+            "0.1.3",
+            Some(TargetOs::MacOs),
+            "aarch64",
+            "https://example.test/dl",
+        )
+        .unwrap()
+        .expect("newer tag must be an update");
+        assert_eq!(update.info.version, "0.1.4");
+        assert_eq!(update.info.asset_name, "Orbit.app.tar.gz");
+        assert_eq!(
+            update.asset_url,
+            "https://example.test/dl/v0.1.4/Orbit.app.tar.gz"
+        );
+        assert_eq!(
+            update.checksums_url,
+            "https://example.test/dl/v0.1.4/SHA256SUMS"
+        );
+        assert_eq!(update.info.notes, "");
+        // Same version → no update
+        assert!(evaluate_from_tag(
+            "v0.1.3",
+            "0.1.3",
+            Some(TargetOs::MacOs),
+            "aarch64",
+            "https://example.test/dl"
+        )
+        .unwrap()
+        .is_none());
+        // Platform without a matching asset → readable error pointing at the release page
+        let err = evaluate_from_tag(
+            "v0.1.4",
+            "0.1.3",
+            Some(TargetOs::Windows),
+            "aarch64",
+            "https://example.test/dl",
+        )
+        .unwrap_err();
+        assert!(err.contains("releases/tag/v0.1.4"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_api_still_resolves_and_downloads_from_the_release_page() {
+        let payload = b"fake-installer-bytes".to_vec();
+        let digest = hex(&Sha256::digest(&payload));
+        // API returns 403 rate-limit; only the release page redirect + derived asset URLs are usable
+        let addr = fake_release_server(&payload, &digest, true);
+        let dir = std::env::temp_dir().join(format!("orbit-update-limited-{}", uuid::Uuid::new_v4()));
+        let state = test_state(&dir, addr);
+
+        let view = state.check().await;
+        assert_eq!(view.phase, UpdatePhase::Available, "{:?}", view.error);
+        let release = view.release.clone().expect("release info");
+        assert_eq!(release.version, "9.9.9");
+        // Without the API there are no notes/sizes - the dialog links to the release page instead
+        assert_eq!(release.notes, "");
+        assert_eq!(release.asset_size, 0);
+        assert_eq!(
+            release.html_url,
+            format!("https://github.com/{REPO}/releases/tag/v9.9.9")
+        );
+        let expected_asset = asset_name_for(
+            current_target().expect("test host has a supported target"),
+            std::env::consts::ARCH,
+            "9.9.9",
+        )
+        .expect("test host has an installer asset");
+        assert_eq!(release.asset_name, expected_asset);
+
+        // The derived download + checksum URLs work end to end
+        state.start_download().unwrap();
+        let mut final_view = state.view();
+        for _ in 0..200 {
+            final_view = state.view();
+            if matches!(
+                final_view.phase,
+                UpdatePhase::Downloaded | UpdatePhase::Error
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            final_view.phase,
+            UpdatePhase::Downloaded,
+            "{:?}",
+            final_view.error
+        );
+        let path = final_view.downloaded_path.expect("downloaded path");
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Opt-in smoke test against the real GitHub Releases API (run with `cargo test -- --ignored`):
     /// verifies field names / asset selection still match what a live release serves.
     #[tokio::test]
@@ -1726,11 +2116,9 @@ mod tests {
     async fn download_with_a_bad_checksum_fails_and_removes_the_file() {
         let payload = b"tampered-bytes".to_vec();
         let wrong = "0".repeat(64);
-        let addr = fake_release_server(&payload, &wrong);
+        let addr = fake_release_server(&payload, &wrong, false);
         let dir = std::env::temp_dir().join(format!("orbit-update-badsum-{}", uuid::Uuid::new_v4()));
-        let mut state = UpdateState::new(&dir);
-        state.api_url = format!("http://{addr}/releases/latest");
-        state.current_version = "0.1.0".into();
+        let state = test_state(&dir, addr);
 
         let view = state.check().await;
         assert_eq!(view.phase, UpdatePhase::Available);

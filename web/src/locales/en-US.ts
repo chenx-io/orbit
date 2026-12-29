@@ -1938,6 +1938,8 @@ const en: Record<string, string> = {
   "update.checking": "Checking for updates…",
   "update.upToDate": "You are on the latest version",
   "update.availableTitle": "New version v{0} available",
+  "update.notesUnavailable":
+    "Release notes are unavailable right now — see the GitHub release page for details",
   "update.download": "Download update",
   "update.downloading": "Downloading v{0}…",
   "update.downloadedTitle": "New version v{0} downloaded",
