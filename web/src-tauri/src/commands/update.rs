@@ -976,21 +976,22 @@ pub fn spawn_auto_check(state: UpdateState) {
 
 // ─────────────────────────── Platform installers ───────────────────────────
 
-/// macOS: extract `Orbit.app` from the `.app.tar.gz`, swap the current bundle in place, relaunch and exit.
+/// macOS: extract `Orbit.app` from the `.app.tar.gz`, swap the target bundle in place, relaunch and exit.
+///
+/// The target is the running `.app` bundle when launched from one (normal install). A dev build / bare binary
+/// has no bundle ancestor - instead of refusing, the release bundle is installed into `/Applications`
+/// (or `~/Applications` when that is not writable), which is also what the shell installer does.
 #[cfg(target_os = "macos")]
 fn install_platform(file: &Path, _target: TargetOs) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前应用：{e}"))?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    // .../Orbit.app/Contents/MacOS/orbit → .../Orbit.app
-    let bundle = exe
-        .ancestors()
-        .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .ok_or_else(|| "当前不是从 .app 应用包启动，无法自动覆盖安装，请到发布页手动下载".to_string())?
-        .to_path_buf();
+    let bundle = macos_install_bundle(&exe)?;
     let parent = bundle
         .parent()
         .ok_or_else(|| "无法定位应用所在目录".to_string())?
         .to_path_buf();
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("无法创建应用目录（{}）：{e}", parent.display()))?;
     let stamp = format!("{}-{}", std::process::id(), now_ms());
     let work = std::env::temp_dir().join(format!("orbit-update-{stamp}"));
     std::fs::create_dir_all(&work).map_err(|e| format!("无法创建临时目录：{e}"))?;
@@ -1013,7 +1014,7 @@ fn install_platform(file: &Path, _target: TargetOs) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&work);
         return Err("更新包内未找到 Orbit.app，无法自动安装".to_string());
     }
-    // Copy next to the current bundle first (`ditto` preserves permissions / symlinks / signatures)
+    // Copy next to the target bundle first (`ditto` preserves permissions / symlinks / signatures)
     let staging = parent.join(format!(".Orbit.app.new-{stamp}"));
     let ditto = std::process::Command::new("ditto")
         .arg(&extracted)
@@ -1028,17 +1029,22 @@ fn install_platform(file: &Path, _target: TargetOs) -> Result<(), String> {
             String::from_utf8_lossy(&ditto.stderr).trim()
         ));
     }
-    // Swap: move the old bundle aside, put the new one in place, restore on failure
+    // Swap: move the old bundle aside (when there is one), put the new one in place, restore on failure
+    let had_existing = bundle.exists();
     let backup = parent.join(format!(".Orbit.app.old-{stamp}"));
-    std::fs::rename(&bundle, &backup).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&staging);
-        format!(
-            "无法替换应用（{} 不可写）：{e}；请到发布页手动下载安装",
-            bundle.display()
-        )
-    })?;
+    if had_existing {
+        std::fs::rename(&bundle, &backup).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!(
+                "无法替换应用（{} 不可写）：{e}；请到发布页手动下载安装",
+                bundle.display()
+            )
+        })?;
+    }
     if let Err(e) = std::fs::rename(&staging, &bundle) {
-        let _ = std::fs::rename(&backup, &bundle);
+        if had_existing {
+            let _ = std::fs::rename(&backup, &bundle);
+        }
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("无法替换应用：{e}"));
     }
@@ -1047,18 +1053,89 @@ fn install_platform(file: &Path, _target: TargetOs) -> Result<(), String> {
         .args(["-dr", "com.apple.quarantine"])
         .arg(&bundle)
         .status();
-    // Relaunch once this process has exited, then clean up the old bundle
-    let script = format!(
-        "sleep 1; rm -rf {}; open -n {}",
-        sh_quote(&backup.display().to_string()),
-        sh_quote(&bundle.display().to_string())
-    );
+    // Relaunch once this process has exited, then clean up the old bundle (only when we created a backup)
+    let script = if had_existing {
+        format!(
+            "sleep 1; rm -rf {}; open -n {}",
+            sh_quote(&backup.display().to_string()),
+            sh_quote(&bundle.display().to_string())
+        )
+    } else {
+        format!("sleep 1; open -n {}", sh_quote(&bundle.display().to_string()))
+    };
     std::process::Command::new("sh")
         .arg("-c")
         .arg(script)
         .spawn()
         .map_err(|e| format!("更新已安装但无法自动重启：{e}；请手动打开 Orbit"))?;
     Ok(())
+}
+
+/// Which bundle to replace / create on macOS.
+///
+/// - Launched from an `.app` (normal install): replace that bundle in place (`.../Orbit.app/Contents/MacOS/orbit`
+///   walks up to `.../Orbit.app`);
+/// - Dev build / bare binary (`target/debug/orbit`, no bundle ancestor): install the release bundle into the
+///   standard location instead — `/Applications/Orbit.app`, or `~/Applications/Orbit.app` when `/Applications`
+///   is not writable. That is also where `install.sh` puts the app, so the result is a normal installation.
+#[cfg(target_os = "macos")]
+fn macos_install_bundle(exe: &Path) -> Result<PathBuf, String> {
+    if let Some(bundle) = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+    {
+        if bundle.parent().is_some_and(dir_writable) {
+            return Ok(bundle.to_path_buf());
+        }
+        // Running from a read-only location (e.g. a mounted DMG, or an app directory owned by another user):
+        // install a copy into the standard location instead of failing the whole update.
+        tracing::info!(
+            "[update] running bundle {} is not writable; installing to the default location instead",
+            bundle.display()
+        );
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法定位用户主目录".to_string())?;
+    let dir = if dir_writable(Path::new("/Applications")) {
+        PathBuf::from("/Applications")
+    } else {
+        let fallback = home.join("Applications");
+        std::fs::create_dir_all(&fallback)
+            .map_err(|e| format!("无法创建目录（{}）：{e}", fallback.display()))?;
+        fallback
+    };
+    let target = dir.join("Orbit.app");
+    tracing::info!(
+        "[update] not running from a .app bundle ({}); installing the release bundle to {}",
+        exe.display(),
+        target.display()
+    );
+    Ok(target)
+}
+
+/// Whether `dir` exists and accepts new files.
+///
+/// `access(2)` is not in std; probing with a temporary file is the portable, race-free-enough check
+/// (`/Applications` is group-writable for admin users, the normal case).
+#[cfg(target_os = "macos")]
+fn dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".orbit-update-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Linux: upgrade the installed package with dpkg / rpm through pkexec, then relaunch.
@@ -1538,6 +1615,48 @@ mod tests {
         assert_eq!(kept.phase, UpdatePhase::Downloaded);
         assert_eq!(kept.downloaded_path.as_deref(), Some(path.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS bundle resolution: launched from a bundle -> replace that bundle; dev / bare binary -> install
+    /// to /Applications (or ~/Applications), never fail with "not running from a .app".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_install_target_prefers_the_running_bundle_and_falls_back_to_applications() {
+        let bundled = Path::new("/Applications/Orbit.app/Contents/MacOS/Orbit");
+        assert_eq!(
+            macos_install_bundle(bundled).unwrap(),
+            PathBuf::from("/Applications/Orbit.app")
+        );
+        // A bundle in a writable location outside /Applications is replaced in place as well
+        let tools = std::env::temp_dir().join(format!("orbit-update-tools-{}", uuid::Uuid::new_v4()));
+        let bundle = tools.join("Orbit.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        let custom = bundle.join("Contents/MacOS/orbit");
+        assert_eq!(macos_install_bundle(&custom).unwrap(), bundle);
+        let _ = std::fs::remove_dir_all(&tools);
+
+        // A bundle in a read-only / missing location (e.g. a mounted DMG) falls back to the standard location
+        let readonly = Path::new("/nonexistent-readonly/Orbit.app/Contents/MacOS/orbit");
+        let target = macos_install_bundle(readonly).unwrap();
+        assert_eq!(target.file_name().unwrap(), "Orbit.app");
+
+        // Dev binary (no `.app` ancestor): falls back to a standard install location instead of erroring
+        let dev = Path::new("/Users/me/orbit/web/src-tauri/target/debug/orbit");
+        let target = macos_install_bundle(dev).unwrap();
+        assert_eq!(target.file_name().unwrap(), "Orbit.app");
+        let parent = target.parent().unwrap();
+        assert!(
+            parent == Path::new("/Applications")
+                || (parent.ends_with("Applications") && parent.starts_with("/Users"))
+                || (parent.ends_with("Applications") && parent.starts_with("/Volumes")),
+            "unexpected install directory: {}",
+            parent.display()
+        );
+        // A directory that merely *contains* `.app` in its name is not a bundle ancestor
+        let tricky = Path::new("/Users/me/orbit-app/target/debug/orbit");
+        let target = macos_install_bundle(tricky).unwrap();
+        assert_eq!(target.file_name().unwrap(), "Orbit.app");
+        assert!(!target.starts_with("/Users/me/orbit-app/target"));
     }
 
     /// Regression test: `start_download` used `tokio::spawn` while being called from a **synchronous** Tauri
