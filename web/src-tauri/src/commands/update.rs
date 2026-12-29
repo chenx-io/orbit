@@ -715,8 +715,11 @@ impl UpdateState {
             (asset_url, checksums_url, asset_name, release.asset_size)
         };
 
+        // Use Tauri's runtime handle rather than `tokio::spawn`: `start_download` is also called from a
+        // synchronous command / the main thread, where there is no ambient Tokio runtime (a bare `tokio::spawn`
+        // panicked with "there is no reactor running" and aborted the app).
         let this = self.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             if let Err(message) = this
                 .run_download(&asset_url, &checksums_url, &asset_name, expected_size)
                 .await
@@ -1172,7 +1175,7 @@ pub async fn update_check(state: State<'_, AppState>) -> Result<UpdateStatusView
 
 /// Start downloading the available update; progress is polled through `update_get_state`.
 #[tauri::command]
-pub fn update_download(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn update_download(state: State<'_, AppState>) -> Result<(), String> {
     state.update.start_download()
 }
 
@@ -1534,6 +1537,47 @@ mod tests {
         let kept = state.check().await;
         assert_eq!(kept.phase, UpdatePhase::Downloaded);
         assert_eq!(kept.downloaded_path.as_deref(), Some(path.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test: `start_download` used `tokio::spawn` while being called from a **synchronous** Tauri
+    /// command on the main thread, where no Tokio runtime is entered - the panic ("there is no reactor running")
+    /// killed the app the moment the user clicked "Download update". Run the whole flow without an ambient runtime.
+    #[test]
+    fn download_starts_without_an_ambient_tokio_runtime() {
+        let payload = b"fake-installer-bytes".to_vec();
+        let digest = hex(&Sha256::digest(&payload));
+        let addr = fake_release_server(&payload, &digest);
+        let dir = std::env::temp_dir().join(format!("orbit-update-sync-{}", uuid::Uuid::new_v4()));
+        let mut state = UpdateState::new(&dir);
+        state.api_url = format!("http://{addr}/releases/latest");
+        state.current_version = "0.1.0".into();
+
+        // A short-lived runtime only for the check; it is dropped before `start_download` below.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let view = runtime.block_on(state.check());
+        drop(runtime);
+        assert_eq!(view.phase, UpdatePhase::Available, "{:?}", view.error);
+
+        // Must not panic even though this thread is not inside any Tokio runtime context
+        state.start_download().unwrap();
+        let mut final_view = state.view();
+        for _ in 0..300 {
+            final_view = state.view();
+            if matches!(
+                final_view.phase,
+                UpdatePhase::Downloaded | UpdatePhase::Error
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            final_view.phase,
+            UpdatePhase::Downloaded,
+            "{:?}",
+            final_view.error
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

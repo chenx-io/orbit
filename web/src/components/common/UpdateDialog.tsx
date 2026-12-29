@@ -186,6 +186,9 @@ export function UpdateDialog() {
           </span>
           <span>{progress ? `${progress.percent}%` : ""}</span>
         </div>
+        <p className="text-xs text-muted-foreground">
+          {t("update.downloadBackgroundHint")}
+        </p>
       </div>
     );
   } else if (phase === "downloaded") {

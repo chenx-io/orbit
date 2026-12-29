@@ -1925,6 +1925,7 @@ const en: Record<string, string> = {
   "grpc.rpcOutput": "Output",
   // ── Updates ──
   "update.entry": "Check for updates",
+  "update.entryDownloading": "Downloading update {0}%",
   "update.entryAvailable": "New version v{0} available",
   "update.title": "Check for updates",
   "update.description": "Check for and install new versions of Orbit",
@@ -1944,6 +1945,8 @@ const en: Record<string, string> = {
     'Clicking "Install and restart" replaces the current version in place and restarts the app.',
   "update.installNow": "Install and restart",
   "update.installing": "Installing update, the app will restart shortly…",
+  "update.downloadBackgroundHint":
+    "Downloading in the background — you can close this dialog; you will be notified when it is ready to install",
   "update.recheck": "Check again",
   "update.retry": "Retry",
   "update.retryInstall": "Retry install",

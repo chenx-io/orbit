@@ -1915,6 +1915,7 @@ const zh: Record<string, string> = {
   "grpc.rpcOutput": "输出",
   // ── 更新 ──
   "update.entry": "检查更新",
+  "update.entryDownloading": "正在下载更新 {0}%",
   "update.entryAvailable": "发现新版本 v{0}，点击查看",
   "update.title": "检查更新",
   "update.description": "检查并安装 Orbit 的新版本",
@@ -1932,6 +1933,8 @@ const zh: Record<string, string> = {
     "点击「立即更新并重启」将自动覆盖安装当前版本并重启应用。",
   "update.installNow": "立即更新并重启",
   "update.installing": "正在安装更新，应用即将重启…",
+  "update.downloadBackgroundHint":
+    "下载在后台进行，可关闭此窗口；完成后会提示安装",
   "update.recheck": "重新检查",
   "update.retry": "重试",
   "update.retryInstall": "重试安装",

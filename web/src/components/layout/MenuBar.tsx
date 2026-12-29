@@ -70,8 +70,17 @@ export function MenuBar() {
   const updateStatus = useAppStore((s) => s.updateStatus);
   const updateDialogOpen = useAppStore((s) => s.updateDialogOpen);
   const setUpdateDialogOpen = useAppStore((s) => s.setUpdateDialogOpen);
+  const updatePhase = updateStatus?.phase;
   const updateAvailable =
-    updateStatus?.phase === "available" || updateStatus?.phase === "downloaded";
+    updatePhase === "available" || updatePhase === "downloaded";
+  // The download runs in the background: keep it visible on the entry even after the dialog is closed
+  const updateTitle =
+    updatePhase === "downloading" && updateStatus?.progress
+      ? format("update.entryDownloading", updateStatus.progress.percent)
+      : updateAvailable && updateStatus?.release
+        ? format("update.entryAvailable", updateStatus.release.version)
+        : t("update.entry");
+  const showUpdateBadge = updateAvailable || updatePhase === "downloading";
 
   const [dataOpen, setDataOpen] = useState(false);
   const [refOpen, setRefOpen] = useState(false);
@@ -214,19 +223,20 @@ export function MenuBar() {
             "relative",
             updateDialogOpen && "bg-accent/20 text-foreground",
           )}
-          title={
-            updateAvailable && updateStatus?.release
-              ? format("update.entryAvailable", updateStatus.release.version)
-              : t("update.entry")
-          }
+          title={updateTitle}
           onClick={() => setUpdateDialogOpen(true)}
         >
-          {updateAvailable ? (
+          {showUpdateBadge ? (
             <ArrowUpCircle className="h-3.5 w-3.5 text-primary" />
           ) : (
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw
+              className={cn(
+                "h-3.5 w-3.5",
+                updatePhase === "checking" && "animate-spin",
+              )}
+            />
           )}
-          {updateAvailable && (
+          {showUpdateBadge && (
             <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-destructive" />
           )}
         </button>
