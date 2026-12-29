@@ -203,6 +203,9 @@ export type AiProposalAction =
   | { type: "updateDataSet"; dataSetId: string }
   | { type: "createEnvironment" }
   | { type: "updateEnvironment"; environmentId: string }
+  | { type: "createDataSource" }
+  | { type: "updateDataSource"; dataSourceId: string }
+  | { type: "deleteDataSource"; dataSourceId: string }
   /** Create / update a script library item (omitting `templateId` = create) */
   | { type: "saveActionTemplate"; templateId?: string | null }
   /** Delete a script library item (requests referencing it become dangling references) */

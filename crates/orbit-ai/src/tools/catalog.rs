@@ -41,6 +41,9 @@ pub const WRITE_TOOLS: &[&str] = &[
     "update_data_set",
     "create_environment",
     "update_environment",
+    "create_data_source",
+    "update_data_source",
+    "delete_data_source",
     "delete_request",
     "delete_scenario",
     "delete_suite",
@@ -48,7 +51,13 @@ pub const WRITE_TOOLS: &[&str] = &[
 ];
 
 /// Execute tools (always require confirmation; load tests also confirm the parameter caps).
-pub const EXECUTE_TOOLS: &[&str] = &["run_request", "run_scenario", "run_suite", "run_load_test"];
+pub const EXECUTE_TOOLS: &[&str] = &[
+    "run_request",
+    "run_scenario",
+    "run_suite",
+    "run_load_test",
+    "test_data_source",
+];
 
 /// Plan tools (visible only in Plan mode; produce no side effects).
 pub const PLAN_TOOLS: &[&str] = &["present_plan"];
@@ -229,7 +238,8 @@ Call it to get real ids before reusing an item via `{{type:\"ref\",library_id:\"
             name: "list_data_sources".into(),
             kind: ToolKind::Read,
             description: "List available data sources (id, name, type; **no credentials**).\
-The datasource of a database action must be one of these ids - a made-up id only fails at runtime.".into(),
+The datasource of a database action must be one of these ids - a made-up id only fails at runtime.\
+In Agent mode the connection registry can be edited with create_data_source / update_data_source / delete_data_source, and test_data_source checks connectivity.".into(),
             parameters: object_schema(json!({}), &[]),
         },
         ToolSpec {
@@ -522,6 +532,52 @@ The change card can revert this deletion.".into(),
                 &["dataSetId"],
             ),
         },
+        // ─── data source connection registry (Agent mode writes) ───
+        ToolSpec {
+            name: "create_data_source".into(),
+            kind: ToolKind::Write,
+            description: "Create a data source from connection info (used by `db` actions and db/redis assertions). \
+`kind` is mysql / postgres / sqlite / redis and `url` must start with the matching scheme (mysql://, postgres:// or postgresql://, sqlite:, redis://); \
+`username` / `password` are optional (they may also be inside the url). Prefer `{{env:VAR}}` or `${VAR}` references over plain-text secrets. \
+Read-only protection and enabled both default to true; advanced pool / timeout settings are managed in the interface module. \
+Credentials are never echoed back in the result or the change card. Use test_data_source afterwards to verify the connection.".into(),
+            parameters: object_schema(
+                json!({
+                    "name": string_prop("display name, e.g. staging-mysql"),
+                    "kind": string_prop("mysql | postgres | sqlite | redis (default mysql)"),
+                    "url": string_prop("connection string, e.g. mysql://user:pass@host:3306/db"),
+                    "username": string_prop("optional username (merged into the url when it has no userinfo)"),
+                    "password": string_prop("optional password; prefer {{env:VAR}} or ${VAR} references"),
+                    "readonly": { "type": "boolean", "description": "read-only guard, default true (only read-only SQL / Redis commands)" },
+                    "enabled": { "type": "boolean", "description": "default true (a disabled source takes part in no query)" },
+                }),
+                &["name", "url"],
+            ),
+        },
+        ToolSpec {
+            name: "update_data_source".into(),
+            kind: ToolKind::Write,
+            description: "Edit an existing data source (name, kind, url, username, password, readonly, enabled). \
+`patch` has JSON Merge Patch semantics: only the given fields change, `null` clears an optional credential; an omitted `password` keeps the stored one. \
+The id must come from list_data_sources. Credentials are never echoed back.".into(),
+            parameters: object_schema(
+                json!({
+                    "dataSourceId": string_prop("data source id (from list_data_sources)"),
+                    "patch": entity_prop("fields to override, e.g. {\"password\":\"{{env:DB_PASS}}\"} or {\"enabled\":false}"),
+                }),
+                &["dataSourceId", "patch"],
+            ),
+        },
+        ToolSpec {
+            name: "delete_data_source".into(),
+            kind: ToolKind::Write,
+            description: "Delete a data source and release its connections. Refused while a request's `db` action still references its id (update those actions first). \
+The change card can revert this deletion (restores the full stored config). Always confirm the exact target with the user first.".into(),
+            parameters: object_schema(
+                json!({ "dataSourceId": string_prop("data source id (from list_data_sources)") }),
+                &["dataSourceId"],
+            ),
+        },
         // ─── execute (confirm each time) ───
         ToolSpec {
             name: "run_request".into(),
@@ -606,6 +662,16 @@ Caps enforced by the product: every VU count / stage target is clamped to 0-100,
                     },
                 }),
                 &["requestId"],
+            ),
+        },
+        ToolSpec {
+            name: "test_data_source".into(),
+            kind: ToolKind::Execute,
+            description: "Test connectivity of an existing data source (opens a real connection, needs user confirmation each time). \
+Returns ok, latency, server version/detail or the failure reason. No credentials are echoed back.".into(),
+            parameters: object_schema(
+                json!({ "dataSourceId": string_prop("data source id (from list_data_sources)") }),
+                &["dataSourceId"],
             ),
         },
         // ─── plan (Plan mode only) ───
@@ -860,6 +926,44 @@ mod tests {
             all_tools().len(),
             "every tool must belong to exactly one tier"
         );
+    }
+
+    /// The connection registry is writable from Agent mode: the user can paste connection info and have it registered.
+    #[test]
+    fn data_source_tools_are_registered_and_self_describing() {
+        for name in [
+            "create_data_source",
+            "update_data_source",
+            "delete_data_source",
+        ] {
+            assert_eq!(kind_of(name), Some(ToolKind::Write), "{name}");
+        }
+        // A real connection is opened, so it belongs to the confirmation-required tier.
+        assert_eq!(kind_of("test_data_source"), Some(ToolKind::Execute));
+        let create = all_tools()
+            .into_iter()
+            .find(|t| t.name == "create_data_source")
+            .expect("create_data_source must exist");
+        let required = create.parameters["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(required, vec!["name", "url"]);
+        for token in [
+            "mysql://",
+            "postgres://",
+            "sqlite:",
+            "redis://",
+            "{{env:VAR}}",
+            "test_data_source",
+        ] {
+            assert!(
+                create.description.contains(token),
+                "create description is missing {token}"
+            );
+        }
     }
 
     #[test]

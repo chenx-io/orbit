@@ -4,7 +4,7 @@
 //! On failure the error message is fed back to the model (a human-readable description) so it can correct itself and retry,
 //! avoiding dirty data being written into the snapshot.
 
-use orbit_config::{ActionTemplate, RequestAction};
+use orbit_config::{ActionTemplate, DataSourceConfig, RequestAction};
 use orbit_data::model::{
     ApiRequest, Collection, Environment, HttpRequest, Scenario, ScenarioDataSet, ScenarioFolder,
     TestSuite,
@@ -1123,6 +1123,96 @@ pub fn normalize_environment(value: &Value, workspace_id: &str) -> AiResult<Envi
         .map_err(|e| AiError::Invalid(format!("environment is invalid: {e}")))
 }
 
+/// Normalize and validate a data source definition (the global connection-registry entity).
+///
+/// Data sources are **global** in Orbit (no workspace scoping, unlike collections/scenarios), so this takes no
+/// workspace id. Natural kind aliases are accepted, and the URL scheme must match the kind: a mismatch would otherwise
+/// only show up as an opaque "connection failed" at run time. Pool / timeout parameters keep `DataSourceConfig`'s
+/// defaults; the host persists the same entity the UI's `ds_upsert` writes.
+pub fn normalize_data_source(value: &Value) -> AiResult<DataSourceConfig> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AiError::Invalid("data source must be a JSON object".into()))?;
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    obj.insert(
+        "id".into(),
+        json!(if id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            id
+        }),
+    );
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return Err(AiError::Invalid("data source needs a name".into()));
+    }
+    obj.insert("name".into(), json!(name));
+    let raw_kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mysql")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = match raw_kind.as_str() {
+        "mysql" | "mariadb" => "mysql",
+        "postgres" | "postgresql" | "pg" => "postgres",
+        "sqlite" | "sqlite3" => "sqlite",
+        "redis" => "redis",
+        other => {
+            return Err(AiError::Invalid(format!(
+                "unsupported data source kind `{other}`: use mysql, postgres, sqlite or redis"
+            )))
+        }
+    };
+    obj.insert("kind".into(), json!(kind));
+    let url = obj
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if url.is_empty() {
+        return Err(AiError::Invalid(
+            "data source needs a url (e.g. mysql://user:pass@host:3306/db)".into(),
+        ));
+    }
+    let schemes: &[&str] = match kind {
+        "mysql" => &["mysql://"],
+        "postgres" => &["postgres://", "postgresql://"],
+        "sqlite" => &["sqlite:"],
+        _ => &["redis://"],
+    };
+    // A URL made entirely of an env reference is resolved by the registry at connect time; its scheme is unknowable here.
+    let placeholder = url.starts_with("{{") || url.starts_with("${");
+    let lower = url.to_ascii_lowercase();
+    if !placeholder && !schemes.iter().any(|s| lower.starts_with(s)) {
+        return Err(AiError::Invalid(format!(
+            "url `{url}` does not match kind `{kind}`: it must start with one of {}",
+            schemes.join(" / ")
+        )));
+    }
+    obj.insert("url".into(), json!(url));
+    // JSON Merge Patch uses null to delete an optional field; serde's Option fields do not accept JSON null here.
+    for field in ["username", "password", "note", "workspaceId"] {
+        if obj.get(field).is_some_and(Value::is_null) {
+            obj.remove(field);
+        }
+    }
+    serde_json::from_value(Value::Object(obj))
+        .map_err(|e| AiError::Invalid(format!("data source is invalid: {e}")))
+}
+
 /// Normalize and validate a scenario.
 pub fn normalize_scenario(value: &Value, workspace_id: &str) -> AiResult<Scenario> {
     let mut obj = value
@@ -1316,6 +1406,47 @@ mod tests {
         assert_eq!(req.name(), "Untitled request");
         assert!(!req.id().is_empty());
         assert_eq!(req.protocol(), "http");
+    }
+
+    #[test]
+    fn data_source_accepts_kind_aliases_and_keeps_safe_defaults() {
+        let cfg = normalize_data_source(&json!({
+            "name": "  staging  ",
+            "kind": "pg",
+            "url": "postgresql://user:pwd@db:5432/app",
+            "password": null,
+        }))
+        .unwrap();
+        assert!(!cfg.id.is_empty(), "a new source gets a generated id");
+        assert_eq!(cfg.name, "staging");
+        assert_eq!(cfg.kind, orbit_config::DataSourceKind::Postgres);
+        assert!(
+            cfg.readonly && cfg.enabled,
+            "read-only guard is on by default"
+        );
+        assert_eq!(cfg.password, None, "null clears an optional credential");
+        assert_eq!(cfg.url, "postgresql://user:pwd@db:5432/app");
+        // A URL held entirely in an env reference cannot be scheme-checked here.
+        let env_ref = normalize_data_source(&json!({
+            "name": "from env", "kind": "redis", "url": "{{env:REDIS_URL}}"
+        }))
+        .unwrap();
+        assert_eq!(env_ref.kind, orbit_config::DataSourceKind::Redis);
+    }
+
+    #[test]
+    fn data_source_rejects_unknown_kind_and_mismatched_scheme() {
+        let err =
+            normalize_data_source(&json!({"name": "x", "kind": "oracle", "url": "oracle://a"}))
+                .unwrap_err()
+                .user_message();
+        assert!(err.contains("unsupported data source kind"), "{err}");
+        let err =
+            normalize_data_source(&json!({"name": "x", "kind": "mysql", "url": "postgres://h/db"}))
+                .unwrap_err()
+                .user_message();
+        assert!(err.contains("does not match kind `mysql`"), "{err}");
+        assert!(normalize_data_source(&json!({"name": "x", "url": "mysql://h/db"})).is_ok());
     }
 
     #[test]

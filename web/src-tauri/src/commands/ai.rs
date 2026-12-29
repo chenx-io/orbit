@@ -938,7 +938,7 @@ pub async fn ai_revert_proposal(
             "this change can no longer be reverted (it was already reverted, or the app was restarted)".into(),
         );
     };
-    ai_host::revert_applied(&state.data, &entry.workspace_id, &entry.undo).await?;
+    ai_host::revert_applied(&state.data, &state.data_sources, &entry.workspace_id, &entry.undo).await?;
     state
         .ai
         .applied
@@ -980,7 +980,7 @@ pub async fn ai_revert_turn(state: State<'_, AppState>, turn_id: String) -> Resu
     let mut failures: Vec<String> = Vec::new();
     let mut failed: Vec<ai_host::AppliedWrite> = Vec::new();
     for entry in entries {
-        match ai_host::revert_applied(&state.data, &entry.workspace_id, &entry.undo).await {
+        match ai_host::revert_applied(&state.data, &state.data_sources, &entry.workspace_id, &entry.undo).await {
             Ok(()) => {
                 state.ai.bus.push(orbit_ai::AiEvent::DataChanged {
                     scope: entry.scope.to_string(),

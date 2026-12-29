@@ -16,7 +16,7 @@ use orbit_ai::session::SessionStore;
 use orbit_ai::tools::validate as vd;
 use orbit_ai::tools::{ToolHost, ToolOutcome};
 use orbit_ai::{AiError, AiResult, EventBus};
-use orbit_config::{ActionTemplate, RequestAction};
+use orbit_config::{ActionTemplate, DataSourceConfig, RequestAction};
 use orbit_data::model::{
     ActionTemplateEntry, ApiRequest, Collection, CollectionItem, Environment, HttpRequest,
     Scenario, ScenarioDataSet, ScenarioFolder, ScenarioStep, TestSuite, Workspace,
@@ -63,6 +63,10 @@ enum WriteOp {
     UpdateDataSet(ScenarioDataSet),
     CreateEnvironment(Environment),
     UpdateEnvironment(Environment),
+    /// Create / update a data source in the global connection registry (also re-registers in the runtime registry).
+    CreateDataSource(DataSourceConfig),
+    UpdateDataSource(DataSourceConfig),
+    DeleteDataSource(String),
     DeleteRequest {
         id: String,
         collection_id: Option<String>,
@@ -145,6 +149,10 @@ pub enum UndoOp {
         id: String,
     },
     RestoreEnvironment(Box<Environment>),
+    RemoveDataSource {
+        id: String,
+    },
+    RestoreDataSource(Box<DataSourceConfig>),
     /// Undo of a deletion: re-insert the request entity and (when it lived in a collection tree) its node.
     RestoreDeletedRequest {
         request: Box<ApiRequest>,
@@ -1241,6 +1249,119 @@ impl TauriToolHost {
                     op: WriteOp::UpdateEnvironment(entity),
                 }
             }
+            "create_data_source" => {
+                let mut raw = json!({
+                    "name": vd::require_str(args, "name")?,
+                    "kind": vd::opt_str(args, "kind").unwrap_or_else(|| "mysql".into()),
+                    "url": vd::require_str(args, "url")?,
+                    "username": args.get("username").cloned().unwrap_or(Value::Null),
+                    "password": args.get("password").cloned().unwrap_or(Value::Null),
+                });
+                // Only pass booleans that were actually given: JSON null would fail the bool field's deserialization.
+                if let Some(v) = vd::opt_bool(args, "readonly") {
+                    raw["readonly"] = json!(v);
+                }
+                if let Some(v) = vd::opt_bool(args, "enabled") {
+                    raw["enabled"] = json!(v);
+                }
+                let entity = vd::normalize_data_source(&raw)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                Prepared {
+                    scope: "datasource",
+                    title: format!("Create data source: {}", entity.name),
+                    target: "Data sources".into(),
+                    action: ProposalAction::CreateDataSource,
+                    before: None,
+                    after: redact_data_source(&entity, None),
+                    op: WriteOp::CreateDataSource(entity),
+                }
+            }
+            "update_data_source" => {
+                let id = vd::require_str(args, "dataSourceId")?;
+                let patch = args
+                    .get("patch")
+                    .ok_or_else(|| Self::tool_err(name, "missing patch argument"))?;
+                let existing = self
+                    .data
+                    .data_sources()
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!(
+                                "data source {id} does not exist: the id must come from list_data_sources"
+                            ),
+                        )
+                    })?;
+                let mut merged = serde_json::to_value(&existing)?;
+                vd::merge_patch(&mut merged, patch);
+                merged["id"] = json!(id);
+                let entity = vd::normalize_data_source(&merged)
+                    .map_err(|e| Self::tool_err(name, e.user_message()))?;
+                Prepared {
+                    scope: "datasource",
+                    title: format!("Update data source: {}", entity.name),
+                    target: format!("Data source {}", existing.name),
+                    action: ProposalAction::UpdateDataSource {
+                        data_source_id: id.clone(),
+                    },
+                    before: Some(redact_data_source(&existing, None)),
+                    after: redact_data_source(&entity, Some(&existing)),
+                    op: WriteOp::UpdateDataSource(entity),
+                }
+            }
+            "delete_data_source" => {
+                let id = vd::require_str(args, "dataSourceId")?;
+                let existing = self
+                    .data
+                    .data_sources()
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .ok_or_else(|| {
+                        Self::tool_err(
+                            name,
+                            format!("data source {id} does not exist; call list_data_sources first"),
+                        )
+                    })?;
+                // Removing a source also strips db actions that reference it from every request: refuse while in use
+                // so the model updates those actions consciously instead of silently losing them.
+                let users: Vec<String> = self
+                    .data
+                    .requests()
+                    .into_iter()
+                    .filter(|(_, req)| {
+                        req.pre_resolve_actions()
+                            .iter()
+                            .chain(req.pre_actions())
+                            .chain(req.post_actions())
+                            .any(|a| {
+                                matches!(a, RequestAction::Db { datasource, .. } if datasource == &id)
+                            })
+                    })
+                    .map(|(rid, req)| format!("{} ({rid})", req.name()))
+                    .collect();
+                if !users.is_empty() {
+                    return Err(Self::tool_err(
+                        name,
+                        format!(
+                            "data source {id} is still referenced by request(s): {}; update those requests first",
+                            users.join(", ")
+                        ),
+                    ));
+                }
+                Prepared {
+                    scope: "datasource",
+                    title: format!("Delete data source: {}", existing.name),
+                    target: format!("Data source {}", existing.name),
+                    action: ProposalAction::DeleteDataSource {
+                        data_source_id: id.clone(),
+                    },
+                    before: Some(redact_data_source(&existing, None)),
+                    after: json!({}),
+                    op: WriteOp::DeleteDataSource(id),
+                }
+            }
             "delete_request" => {
                 let request_id = vd::require_str(args, "requestId")?;
                 let existing = self.data.request(&request_id).ok_or_else(|| {
@@ -1435,7 +1556,11 @@ impl TauriToolHost {
     ///
     /// Called **before** persisting, so a snapshot that cannot be read fails the tool call instead of leaving a write
     /// that can never be undone.
-    fn undo_for(prepared: &Prepared, live_environment: Option<Environment>) -> AiResult<UndoOp> {
+    fn undo_for(
+        prepared: &Prepared,
+        live_environment: Option<Environment>,
+        live_data_source: Option<DataSourceConfig>,
+    ) -> AiResult<UndoOp> {
         fn restore<T: serde::de::DeserializeOwned>(prepared: &Prepared, what: &str) -> AiResult<T> {
             let before = prepared.before.clone().ok_or_else(|| {
                 AiError::Invalid(format!(
@@ -1508,6 +1633,14 @@ impl TauriToolHost {
             WriteOp::DeleteSuite(_) => UndoOp::RestoreSuite(Box::new(restore(prepared, "suite")?)),
             WriteOp::DeleteDataSet(_) => {
                 UndoOp::RestoreDataSet(Box::new(restore(prepared, "data set")?))
+            }
+            WriteOp::CreateDataSource(c) => UndoOp::RemoveDataSource { id: c.id.clone() },
+            // The proposal's before/after snapshots are redacted, so the real stored entity is handed in by the
+            // caller for both updates and deletions (a revert must restore the actual credentials, not "(hidden)").
+            WriteOp::UpdateDataSource(_) | WriteOp::DeleteDataSource(_) => {
+                UndoOp::RestoreDataSource(Box::new(live_data_source.ok_or_else(|| {
+                    AiError::Invalid(format!("{} no longer exists", prepared.title))
+                })?))
             }
         };
         Ok(undo)
@@ -1584,6 +1717,19 @@ impl TauriToolHost {
                 .upsert_environment(e.clone())
                 .await
                 .map_err(db_err)?,
+            // Data sources live in both the snapshot (persistence) and the runtime registry (lazy connection pools).
+            // Mirror the UI's ds_upsert / ds_remove so the next db action sees the new config immediately.
+            WriteOp::CreateDataSource(c) | WriteOp::UpdateDataSource(c) => {
+                self.data
+                    .upsert_data_source(c.clone())
+                    .await
+                    .map_err(db_err)?;
+                self.data_sources.register(c.clone()).await;
+            }
+            WriteOp::DeleteDataSource(id) => {
+                self.data.remove_data_source(id).await.map_err(db_err)?;
+                self.data_sources.remove(id).await;
+            }
             WriteOp::DeleteRequest {
                 id, collection_id, ..
             } => {
@@ -2418,6 +2564,7 @@ pub fn compile_report_detail(
 /// with an explanation instead of orphaning whatever was created inside them (the caller reverts newest-first).
 pub async fn revert_applied(
     data: &DataService<FileStorage>,
+    data_sources: &orbit_datasource::DataSourceRegistry,
     workspace_id: &str,
     undo: &UndoOp,
 ) -> Result<(), String> {
@@ -2526,6 +2673,33 @@ pub async fn revert_applied(
                 .await
                 .map_err(err)?;
         }
+        UndoOp::RemoveDataSource { id } => {
+            // `remove_data_source` strips db actions referencing this id from every request, so refuse while in use.
+            let usages = data
+                .requests()
+                .into_iter()
+                .filter(|(_, req)| {
+                    req.pre_resolve_actions()
+                        .iter()
+                        .chain(req.pre_actions())
+                        .chain(req.post_actions())
+                        .any(|a| matches!(a, RequestAction::Db { datasource, .. } if datasource == id))
+                })
+                .count();
+            if usages > 0 {
+                return Err(format!(
+                    "the data source is still referenced by {usages} request(s); revert those changes first"
+                ));
+            }
+            data.remove_data_source(id).await.map_err(err)?;
+            data_sources.remove(id).await;
+        }
+        UndoOp::RestoreDataSource(cfg) => {
+            data.upsert_data_source((**cfg).clone())
+                .await
+                .map_err(err)?;
+            data_sources.register((**cfg).clone()).await;
+        }
         UndoOp::RestoreDeletedRequest {
             request,
             collection_id,
@@ -2585,6 +2759,50 @@ fn redact_environment(env: &Environment, previous: Option<&Environment>) -> Valu
         }
     }
     value
+}
+
+/// Data-source snapshot for the change card / tool result: never expose a password or an inline URL credential.
+///
+/// The real config is still persisted (and handed to the undo record separately); only the model-facing and UI-facing
+/// copies are redacted, following the same rule as environment secrets.
+fn redact_data_source(cfg: &DataSourceConfig, previous: Option<&DataSourceConfig>) -> Value {
+    let mut value = serde_json::to_value(cfg).unwrap_or(Value::Null);
+    if cfg.password.is_some() {
+        let mask = match previous {
+            Some(prev) if prev.password != cfg.password => "(hidden) updated",
+            _ => "(hidden)",
+        };
+        value["password"] = json!(mask);
+    }
+    value["url"] = json!(mask_url_password(&cfg.url));
+    value
+}
+
+/// Replace the password in a connection URL's userinfo (`scheme://user:pass@host`) with a mask.
+fn mask_url_password(url: &str) -> String {
+    let Some(sep) = url.find("://") else {
+        return url.to_string();
+    };
+    let start = sep + 3;
+    let authority_end = url[start..]
+        .find(['/', '?', '#'])
+        .map(|i| start + i)
+        .unwrap_or(url.len());
+    let authority = &url[start..authority_end];
+    let Some(at) = authority.find('@') else {
+        return url.to_string();
+    };
+    let userinfo = &authority[..at];
+    let Some(colon) = userinfo.find(':') else {
+        return url.to_string();
+    };
+    format!(
+        "{}{}:***@{}{}",
+        &url[..start],
+        &userinfo[..colon],
+        &authority[at + 1..],
+        &url[authority_end..]
+    )
 }
 
 /// Locate a request node in a collection tree: `Some(None)` = at the collection root, `Some(Some(folder_id))` = inside
@@ -3218,7 +3436,8 @@ impl ToolHost for TauriToolHost {
                     .prepare(name, args)?
                     .ok_or_else(|| Self::tool_err(name, "unable to prepare write operation"))?;
                 // Build the inverse first: a missing/unreadable snapshot fails here, before anything is written.
-                // Environment updates need the live entity because the proposal's before snapshot has secret values masked.
+                // Environment updates need the live entity because the proposal's before snapshot has secret values masked;
+                // data-source updates / deletions need it for the same reason (connection strings and passwords).
                 let live_env = match &prepared.op {
                     WriteOp::UpdateEnvironment(e) => self
                         .data
@@ -3227,7 +3446,20 @@ impl ToolHost for TauriToolHost {
                         .find(|x| x.id == e.id),
                     _ => None,
                 };
-                let undo = Self::undo_for(&prepared, live_env)?;
+                let live_data_source = match &prepared.op {
+                    WriteOp::UpdateDataSource(c) => self
+                        .data
+                        .data_sources()
+                        .into_iter()
+                        .find(|x| x.id == c.id),
+                    WriteOp::DeleteDataSource(id) => self
+                        .data
+                        .data_sources()
+                        .into_iter()
+                        .find(|x| &x.id == id),
+                    _ => None,
+                };
+                let undo = Self::undo_for(&prepared, live_env, live_data_source)?;
                 self.apply(&prepared.op).await?;
                 self.notify_changed(prepared.scope);
                 // Include the id in the summary: this is the **only** place the model can get the new object's id. Previously it only returned "Applied: Create request: Login",
@@ -3381,6 +3613,41 @@ impl ToolHost for TauriToolHost {
                     plan: None,
                 })
             }
+            "test_data_source" => {
+                let id = vd::require_str(args, "dataSourceId")?;
+                let exists = self.data.data_sources().iter().any(|c| c.id == id);
+                if !exists {
+                    return Err(Self::tool_err(
+                        name,
+                        format!("data source {id} does not exist; call list_data_sources first"),
+                    ));
+                }
+                let report = self.data_sources.test(&id).await;
+                let summary = if report.ok {
+                    format!(
+                        "Connection OK: {} ({} ms){}",
+                        report.name,
+                        report.latency_ms,
+                        report
+                            .detail
+                            .as_deref()
+                            .map(|d| format!(" · {d}"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "Connection failed: {}",
+                        report.error.as_deref().unwrap_or("unknown error")
+                    )
+                };
+                Ok(ToolOutcome {
+                    ok: report.ok,
+                    summary,
+                    payload: serde_json::to_value(&report)?,
+                    proposal: None,
+                    plan: None,
+                })
+            }
             other => Err(AiError::UnknownTool(other.to_string())),
         }
     }
@@ -3413,6 +3680,163 @@ impl TauriToolHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_credentials_are_masked_but_the_host_is_kept() {
+        assert_eq!(
+            mask_url_password("mysql://user:topsecret@db:3306/app"),
+            "mysql://user:***@db:3306/app"
+        );
+        assert_eq!(
+            mask_url_password("redis://:pwd@cache:6379/0"),
+            "redis://:***@cache:6379/0"
+        );
+        assert_eq!(
+            mask_url_password("sqlite:/tmp/orbit.db"),
+            "sqlite:/tmp/orbit.db",
+            "a URL without userinfo is untouched"
+        );
+    }
+
+    /// Connection info pasted into the assistant is registered in both the snapshot and the runtime registry, never
+    /// echoed back to the model / change card, and every write is revertible with the real (unmasked) config.
+    #[tokio::test]
+    async fn data_source_crud_never_leaks_credentials_and_reverts() {
+        let dir = std::env::temp_dir().join(format!("orbit-ai-ds-{}", uuid::Uuid::new_v4()));
+        let data = Arc::new(
+            DataService::open(FileStorage::new(dir.join("data.json")), 1)
+                .await
+                .unwrap(),
+        );
+        let ws = data
+            .active_workspace_id()
+            .unwrap_or_else(|| "default".to_string());
+        let registry = Arc::new(orbit_datasource::DataSourceRegistry::new());
+        let host = TauriToolHost {
+            data: data.clone(),
+            data_sources: registry.clone(),
+            cookie_jar: Arc::new(tokio::sync::Mutex::new(
+                orbit_engine::cookie_jar::CookieJar::new(),
+            )),
+            workspace_id: ws.clone(),
+            app_data_dir: dir.clone(),
+            bus: EventBus::new(),
+            sessions: SessionStore::new(dir.join("sessions")),
+            session_id: "sess-1".into(),
+            cancel: CancellationToken::new(),
+            turn_id: "turn-1".into(),
+            applied: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+
+        // 1. Create from connection info.
+        let out = host
+            .call(
+                "create_data_source",
+                &json!({
+                    "name": "staging",
+                    "kind": "pg",
+                    "url": "postgresql://user:topsecret@db:5432/app",
+                    "password": "topsecret",
+                }),
+            )
+            .await
+            .unwrap();
+        let id = out.payload["id"].as_str().unwrap().to_string();
+        assert!(out.summary.contains("Create data source: staging"));
+        let proposal = serde_json::to_value(out.proposal.as_ref().unwrap())
+            .unwrap()
+            .to_string();
+        assert!(
+            !proposal.contains("topsecret"),
+            "credentials must never reach the change card: {proposal}"
+        );
+        assert!(!out.payload.to_string().contains("topsecret"));
+        assert!(proposal.contains("user:***@db:5432/app"), "{proposal}");
+        let stored = data
+            .data_sources()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert_eq!(stored.password.as_deref(), Some("topsecret"));
+        assert_eq!(stored.kind, orbit_config::DataSourceKind::Postgres);
+        assert!(
+            registry.config(&id).await.is_some(),
+            "the runtime registry must be updated as well"
+        );
+
+        // 2. Patch only the fields given; an omitted password keeps its value.
+        let out = host
+            .call(
+                "update_data_source",
+                &json!({
+                    "dataSourceId": id,
+                    "patch": { "enabled": false, "password": "{{env:DB_PASS}}" },
+                }),
+            )
+            .await
+            .unwrap();
+        let updated = data
+            .data_sources()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.password.as_deref(), Some("{{env:DB_PASS}}"));
+        assert_eq!(updated.url, stored.url);
+        assert!(
+            !serde_json::to_value(&out.proposal)
+                .unwrap()
+                .to_string()
+                .contains("{{env:DB_PASS}}")
+        );
+
+        // 3. A db action referencing it blocks deletion (remove_data_source would strip those actions).
+        let req = vd::normalize_request(&json!({
+            "name": "uses ds",
+            "method": "GET",
+            "url": "https://x",
+            "preActions": [{ "type": "db", "datasource": id, "sql": "SELECT 1" }],
+        }))
+        .unwrap();
+        let req_id = req.id().to_string();
+        data.upsert_request(req).await.unwrap();
+        let err = host
+            .call("delete_data_source", &json!({ "dataSourceId": id }))
+            .await
+            .expect_err("a referenced data source must not be deleted")
+            .to_string();
+        assert!(err.contains("still referenced"), "{err}");
+        data.remove_request(&req_id).await.unwrap();
+
+        // 4. Delete, then revert with the real stored config (not the masked proposal snapshot).
+        host.call("delete_data_source", &json!({ "dataSourceId": id }))
+            .await
+            .unwrap();
+        assert!(data.data_sources().iter().all(|c| c.id != id));
+        assert!(registry.config(&id).await.is_none());
+        let entry = host.applied.lock().unwrap().last().unwrap().clone();
+        revert_applied(&data, &registry, &ws, &entry.undo)
+            .await
+            .unwrap();
+        let restored = data
+            .data_sources()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert_eq!(restored.password.as_deref(), Some("{{env:DB_PASS}}"));
+        assert!(!restored.enabled);
+        assert!(registry.config(&id).await.is_some());
+
+        // 5. Reverting a creation removes it from both places again.
+        let create_entry = host.applied.lock().unwrap().first().unwrap().clone();
+        revert_applied(&data, &registry, &ws, &create_entry.undo)
+            .await
+            .unwrap();
+        assert!(data.data_sources().iter().all(|c| c.id != id));
+        assert!(registry.config(&id).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn load_summary_names_failed_thresholds_and_clamped_values() {
@@ -3497,7 +3921,7 @@ mod tests {
             after: json!({}),
             op: WriteOp::CreateCollection(collection.clone()),
         };
-        match TauriToolHost::undo_for(&create, None).unwrap() {
+        match TauriToolHost::undo_for(&create, None, None).unwrap() {
             UndoOp::RemoveCollection { id } => assert_eq!(id, collection.id),
             _ => panic!("creating a collection must undo by removing it"),
         }
@@ -3521,7 +3945,7 @@ mod tests {
             after: serde_json::to_value(&updated).unwrap(),
             op: WriteOp::UpdateRequest(updated),
         };
-        match TauriToolHost::undo_for(&edit, None).unwrap() {
+        match TauriToolHost::undo_for(&edit, None, None).unwrap() {
             UndoOp::RestoreRequest(before) => {
                 assert_eq!(before.id(), request_id);
                 assert_eq!(before.protocol(), "http");
@@ -4044,8 +4468,10 @@ mod tests {
         assert!(insert_request_node(&mut tree.items, &request_id, None));
         data.upsert_collection(tree).await.unwrap();
 
+        let registry = orbit_datasource::DataSourceRegistry::new();
         revert_applied(
             &data,
+            &registry,
             &ws,
             &UndoOp::RemoveRequest {
                 id: request_id.clone(),
@@ -4279,7 +4705,7 @@ mod tests {
                 parent_id: Some("f1".into()),
             },
         };
-        match TauriToolHost::undo_for(&delete, None).unwrap() {
+        match TauriToolHost::undo_for(&delete, None, None).unwrap() {
             UndoOp::RestoreDeletedRequest {
                 request,
                 collection_id,
@@ -4317,7 +4743,7 @@ mod tests {
             after: Value::Null,
             op: WriteOp::DeleteScenario("sc1".into()),
         };
-        match TauriToolHost::undo_for(&delete_scenario, None).unwrap() {
+        match TauriToolHost::undo_for(&delete_scenario, None, None).unwrap() {
             UndoOp::RestoreScenario(restored) => assert_eq!(restored.id, "sc1"),
             _ => panic!("deleting a scenario must undo by restoring it"),
         }

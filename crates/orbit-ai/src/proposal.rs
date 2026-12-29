@@ -80,6 +80,18 @@ pub enum ProposalAction {
     },
     /// Create a CSV dataset.
     CreateDataSet,
+    /// Create a data source in the global connection registry.
+    CreateDataSource,
+    /// Update an existing data source.
+    UpdateDataSource {
+        /// Target data source id.
+        data_source_id: String,
+    },
+    /// Delete a data source (refused while a db action still references it).
+    DeleteDataSource {
+        /// Target data source id.
+        data_source_id: String,
+    },
     /// Create an environment.
     CreateEnvironment,
     /// Update an existing environment.
