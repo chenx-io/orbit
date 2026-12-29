@@ -18,3 +18,4 @@ pub mod reports;
 pub mod scenario_reports;
 pub mod session;
 pub mod store;
+pub mod update;

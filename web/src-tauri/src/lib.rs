@@ -151,6 +151,9 @@ pub fn run() {
             // Cookie Jar (session persistence): shared instance for one-off debug / AI runs
             let cookie_jar = Arc::new(Mutex::new(orbit_engine::cookie_jar::CookieJar::new()));
 
+            // App self-update state (settings in <app_data_dir>/update_settings.json; downloads in updates/)
+            let update_state = commands::update::UpdateState::new(&app_dir);
+
             // Build app state
             let app_state = AppState {
                 mock_server: Arc::new(RwLock::new(state::MockServerHandle::new())),
@@ -179,9 +182,12 @@ pub fn run() {
                 cookie_jar: cookie_jar.clone(),
                 // AI assistant: credentials and sessions live in <app_data_dir>/ai (not in the snapshot)
                 ai: commands::ai::AiState::new(&app_dir),
+                update: update_state.clone(),
             };
 
             app.manage(app_state);
+            // Auto update check loop (on by default; governed by the persisted update settings)
+            commands::update::spawn_auto_check(update_state);
             // Registry managed separately (for proxy request DB/Redis assertion injection)
             app.manage::<std::sync::Arc<orbit_datasource::DataSourceRegistry>>(
                 data_sources.clone(),
@@ -404,6 +410,14 @@ pub fn run() {
             commands::ai::ai_abort_turn,
             commands::ai::ai_approve_tool,
             commands::ai::ai_drain_events,
+            // App self-update (settings / check / download / in-place install)
+            commands::update::update_get_settings,
+            commands::update::update_set_settings,
+            commands::update::update_get_state,
+            commands::update::update_check,
+            commands::update::update_download,
+            commands::update::update_install,
+            commands::update::update_reveal_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

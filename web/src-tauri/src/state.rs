@@ -38,6 +38,8 @@ pub struct AppState {
     pub cookie_jar: std::sync::Arc<Mutex<orbit_engine::cookie_jar::CookieJar>>,
     /// AI assistant runtime (credentials / sessions / event buffer / pending-approval channel)
     pub ai: crate::commands::ai::AiState,
+    /// App self-update runtime (settings / check & download status / auto-check loop)
+    pub update: crate::commands::update::UpdateState,
 }
 
 pub struct MockServerHandle {

@@ -18,6 +18,8 @@ import {
   Server,
   HardDrive,
   Sparkles,
+  ArrowUpCircle,
+  RefreshCw,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -37,6 +39,7 @@ import { useT, type TKey } from "@/lib/i18n";
 import { useAppStore } from "@/store/useStore";
 import { DataManageDialog } from "@/components/common/DataManageDialog";
 import { ReferenceDialog } from "@/components/common/ReferenceDialog";
+import { isTauri } from "@/lib/bridge";
 import { EnvSwitcher } from "./EnvSwitcher";
 import { WindowControls } from "./WindowChrome";
 
@@ -51,7 +54,7 @@ const menuBtnCls =
   "flex h-6 items-center gap-1 rounded px-2 text-xs font-medium text-muted-foreground hover:bg-accent/15 hover:text-foreground";
 
 export function MenuBar() {
-  const { t } = useT();
+  const { t, format } = useT();
   const workspaces = useAppStore((s) => s.workspaces);
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
@@ -64,6 +67,11 @@ export function MenuBar() {
   const setLocale = useAppStore((s) => s.setLocale);
   const aiDrawerOpen = useAppStore((s) => s.aiDrawerOpen);
   const toggleAiDrawer = useAppStore((s) => s.aiToggleDrawer);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const updateDialogOpen = useAppStore((s) => s.updateDialogOpen);
+  const setUpdateDialogOpen = useAppStore((s) => s.setUpdateDialogOpen);
+  const updateAvailable =
+    updateStatus?.phase === "available" || updateStatus?.phase === "downloaded";
 
   const [dataOpen, setDataOpen] = useState(false);
   const [refOpen, setRefOpen] = useState(false);
@@ -196,6 +204,33 @@ export function MenuBar() {
       >
         <Database className="h-3.5 w-3.5" />
       </button>
+
+      {/* Check for updates (desktop only): highlighted with a dot when a new version is available */}
+      {isTauri() && (
+        <button
+          data-tauri-drag-region="false"
+          className={cn(
+            menuBtnCls,
+            "relative",
+            updateDialogOpen && "bg-accent/20 text-foreground",
+          )}
+          title={
+            updateAvailable && updateStatus?.release
+              ? format("update.entryAvailable", updateStatus.release.version)
+              : t("update.entry")
+          }
+          onClick={() => setUpdateDialogOpen(true)}
+        >
+          {updateAvailable ? (
+            <ArrowUpCircle className="h-3.5 w-3.5 text-primary" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5" />
+          )}
+          {updateAvailable && (
+            <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-destructive" />
+          )}
+        </button>
+      )}
 
       {/* Theme */}
       <Popover>

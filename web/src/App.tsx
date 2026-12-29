@@ -6,6 +6,7 @@ import { WorkspacePicker } from "@/components/layout/WorkspacePicker";
 import { GlobalOverlays } from "@/components/layout/GlobalOverlays";
 import { useAppStore } from "@/store/useStore";
 import { initPersistence, saveNow } from "@/lib/persistence";
+import { useUpdateWatcher } from "@/hooks/useUpdateWatcher";
 
 function useTheme() {
   const theme = useAppStore((s) => s.theme);
@@ -35,6 +36,8 @@ export default function App() {
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
 
   useTheme();
+  // App self-update watcher: polls the update state and notifies when a new version is available (desktop only)
+  useUpdateWatcher();
 
   // Local snapshot persistence: load on startup → restore store → subscribe to autosave (debounced)
   useEffect(() => {

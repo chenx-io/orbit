@@ -14,6 +14,7 @@ import type { PluginSlice } from "./slices/pluginSlice";
 import type { LoadTestSlice } from "./slices/loadTestSlice";
 import type { WorkspaceSlice } from "./slices/workspaceSlice";
 import type { AiSlice } from "./slices/aiSlice";
+import type { UpdateSlice } from "./slices/updateSlice";
 
 export type AppState = AppSlice &
   CollectionSlice &
@@ -28,4 +29,5 @@ export type AppState = AppSlice &
   PluginSlice &
   LoadTestSlice &
   WorkspaceSlice &
-  AiSlice;
+  AiSlice &
+  UpdateSlice;

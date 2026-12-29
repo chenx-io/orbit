@@ -1923,6 +1923,42 @@ const en: Record<string, string> = {
   "grpc.serverAddrExample": "Server address, e.g. http://localhost:50051",
   "grpc.rpcInput": "Input",
   "grpc.rpcOutput": "Output",
+  // ── Updates ──
+  "update.entry": "Check for updates",
+  "update.entryAvailable": "New version v{0} available",
+  "update.title": "Check for updates",
+  "update.description": "Check for and install new versions of Orbit",
+  "update.currentVersion": "Current version v{0}",
+  "update.desktopOnly":
+    "Automatic updates are only available in the desktop app",
+  "update.idleHint":
+    'Click "Check for updates" below to look for a newer version',
+  "update.checkNow": "Check for updates",
+  "update.checking": "Checking for updates…",
+  "update.upToDate": "You are on the latest version",
+  "update.availableTitle": "New version v{0} available",
+  "update.download": "Download update",
+  "update.downloading": "Downloading v{0}…",
+  "update.downloadedTitle": "New version v{0} downloaded",
+  "update.downloadedHint":
+    'Clicking "Install and restart" replaces the current version in place and restarts the app.',
+  "update.installNow": "Install and restart",
+  "update.installing": "Installing update, the app will restart shortly…",
+  "update.recheck": "Check again",
+  "update.retry": "Retry",
+  "update.retryInstall": "Retry install",
+  "update.reveal": "Show download location",
+  "update.failed": "Failed to check for updates",
+  "update.view": "View",
+  "update.toast.available": "New version v{0} available",
+  "update.toast.downloaded": "v{0} downloaded and ready to install",
+  "update.settings.autoCheck": "Check for updates automatically",
+  "update.settings.autoCheckHint":
+    "Check on startup and at the selected interval, and notify when a new version is found",
+  "update.settings.interval": "Check interval",
+  "update.settings.lastChecked": "Last checked: {0}",
+  "update.interval.hours": "{0} hours",
+  "update.interval.minutes": "{0} minutes",
 };
 
 export default en;

@@ -9,6 +9,7 @@
 // - reports.ts      → performance reports & baseline management
 // - scenarioReports.ts → automation scenario run reports (persistence / history list)
 // - ai.ts            → AI assistant (BYOK credentials / sessions / turns / event polling, desktop only)
+// - update.ts        → app self-update (settings / check / download / install, desktop only)
 export { isTauri } from "./client";
 export {
   generateDynamicValue,
@@ -159,6 +160,23 @@ export {
   connectAiEvents,
 } from "./ai";
 export type { AiSessionPatch } from "./ai";
+export {
+  updateCheck,
+  updateDownload,
+  updateGetSettings,
+  updateGetState,
+  updateInstall,
+  updateRevealDownload,
+  updateSetSettings,
+} from "./update";
+export type {
+  UpdateDownloadProgress,
+  UpdateReleaseInfo,
+  UpdateSettings,
+  UpdateSettingsInput,
+  UpdateStatus,
+} from "@/data/updateTypes";
+export { UPDATE_INTERVAL_OPTIONS } from "@/data/updateTypes";
 export type {
   AiContextSummary,
   AiContextUsage,

@@ -22,6 +22,7 @@ import { createPluginSlice } from "./slices/pluginSlice";
 import { createLoadTestSlice } from "./slices/loadTestSlice";
 import { createWorkspaceSlice } from "./slices/workspaceSlice";
 import { createAiSlice } from "./slices/aiSlice";
+import { createUpdateSlice } from "./slices/updateSlice";
 
 export const useAppStore = create<AppState>()((...a) => ({
   ...createAppSlice(...a),
@@ -38,6 +39,7 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createLoadTestSlice(...a),
   ...createWorkspaceSlice(...a),
   ...createAiSlice(...a),
+  ...createUpdateSlice(...a),
 }));
 
 // Convenience selectors
