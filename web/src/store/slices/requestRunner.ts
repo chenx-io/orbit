@@ -61,6 +61,8 @@ export const createRequestRunnerSlice: StateCreator<
 
     const env = s.environments.find((e) => e.id === s.activeEnvId);
     const vars: Record<string, string> = {
+      // Global secrets are the lowest priority: usable for {{secret}} templates and readable from scripts
+      ...(s.globalSecrets ?? {}),
       ...s.globalVariables,
       ...(env?.variables ?? {}),
       // Secrets are merged into the variable snapshot: usable both for {{secret}} template resolution

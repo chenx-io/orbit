@@ -1968,8 +1968,14 @@ impl TauriToolHost {
         if self.cancel.is_cancelled() {
             return Err(AiError::Cancelled);
         }
+        // Script-library references are expanded into concrete actions here (the engine gets no library table via YAML)
+        let library = self.data.action_templates_in(&self.ws());
         let yaml = ai_plan::build_scenario_plan_yaml_with_iterations(
-            scenario, requests, extra_vars, iterations,
+            scenario,
+            requests,
+            extra_vars,
+            iterations,
+            &library,
         )
         .map_err(|m| Self::tool_err("run_scenario", m))?;
         let plan = orbit_config::from_str(&yaml)
@@ -2245,6 +2251,7 @@ impl TauriToolHost {
         model: &ai_plan::LoadModel,
         applied: &Value,
         thresholds: &[String],
+        environment_id: Option<&str>,
     ) -> AiResult<Value> {
         if self.cancel.is_cancelled() {
             return Err(AiError::Cancelled);
@@ -2261,7 +2268,11 @@ impl TauriToolHost {
                 "load tests currently support HTTP requests only",
             ));
         };
-        let yaml = ai_plan::build_load_plan_yaml(&http, model, thresholds)
+        // Mirror run_request: plan variables (incl. environment secrets) + the request's pre/post actions
+        // (expanded against the script library), so auth/signing pre-scripts and {{var}} placeholders work under load.
+        let env_vars = self.env_vars(environment_id);
+        let library = self.data.action_templates_in(&self.ws());
+        let yaml = ai_plan::build_load_plan_yaml(&http, model, thresholds, &env_vars, &library)
             .map_err(|m| Self::tool_err("run_load_test", m))?;
         let plan = orbit_config::from_str(&yaml)
             .map_err(|e| Self::tool_err("run_load_test", format!("plan parse failed: {e}")))?;
@@ -3667,12 +3678,13 @@ impl ToolHost for TauriToolHost {
             }
             "run_load_test" => {
                 let id = vd::require_str(args, "requestId")?;
+                let env_id = vd::opt_str(args, "environmentId");
                 let (model, applied) =
                     ai_plan::normalize_load_model(args).map_err(|m| Self::tool_err(name, m))?;
                 let thresholds = ai_plan::normalize_thresholds(args.get("thresholds"))
                     .map_err(|m| Self::tool_err(name, m))?;
                 let raw = self
-                    .run_load_test(&id, &model, &applied, &thresholds)
+                    .run_load_test(&id, &model, &applied, &thresholds, env_id.as_deref())
                     .await?;
                 let (summary, payload) = summarize_load_result(&raw);
                 Ok(ToolOutcome {

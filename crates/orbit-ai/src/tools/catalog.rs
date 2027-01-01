@@ -641,6 +641,7 @@ Caps enforced by the product: every VU count / stage target is clamped to 0-100,
             parameters: object_schema(
                 json!({
                     "requestId": string_prop("request id under load test"),
+                    "environmentId": string_prop("environment id (optional; defaults to the active environment)"),
                     "executor": {
                         "type": "string",
                         "description": "constant-vus (default) / ramping-vus / constant-arrival-rate",

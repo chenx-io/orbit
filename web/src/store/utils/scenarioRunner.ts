@@ -77,7 +77,11 @@ export function resolveEnv(
   if (!envId) return { name: null, vars: base };
   const env = environments.find((e) => e.id === envId);
   if (!env) return { name: null, vars: base };
-  return { name: env.name, vars: { ...base, ...(env.variables ?? {}) } };
+  // Secrets join the snapshot just like a one-off send: readable by scripts (pm.secret.get / pm.environment.get)
+  return {
+    name: env.name,
+    vars: { ...base, ...(env.variables ?? {}), ...(env.secrets ?? {}) },
+  };
 }
 
 /** Execution plan of a single scenario: environment / data rows / rounds / failure policy */

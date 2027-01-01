@@ -22,6 +22,7 @@ import type {
   WsRequest,
 } from "@/data/types";
 import { isConnectionCollection, isHttpRequest } from "@/data/types";
+import { buildAuthHeaders, buildDefaultHeaders } from "@/lib/request";
 import { getActiveBody, stripBodyComments } from "@/lib/requestBody";
 import { buildRequestUrlRaw } from "@/lib/resolve";
 import {
@@ -34,6 +35,61 @@ import {
 /** YAML double-quoted string escaping (backslash / quote / newline) */
 function yqStr(s: string): string {
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`;
+}
+
+/** Top-level `variables:` block shared by load-test and scenario plans (kept empty when there are no variables). */
+function variablesBlock(envVars: Record<string, string> | undefined): string {
+  const entries = Object.entries(envVars ?? {});
+  if (entries.length === 0) return "";
+  const lines = entries
+    .map(([k, v]) => `  ${yqStr(k)}: ${yqStr(v)}`)
+    .join("\n");
+  return `variables:\n${lines}\n`;
+}
+
+/** Content-Type implied by the body mode (mirrors the engine's `finalize_body`). */
+function implicitContentType(req: HttpRequest): string | undefined {
+  switch (req.bodyMode) {
+    case "json":
+      return "application/json";
+    case "xml":
+      return "application/xml";
+    case "raw":
+      return req.contentType || "text/plain";
+    case "x-www-form-urlencoded":
+      return "application/x-www-form-urlencoded";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Effective headers to place in a YAML plan (load test / scenario), mirroring the single-request template:
+ * default headers (Accept / User-Agent / Connection / Cache-Control / Content-Type / Cookie) < auth headers < user headers.
+ *
+ * Without this, YAML plans silently lost headers that a one-off send adds automatically — most notably
+ * `Content-Type` derived from the body mode and the `Authorization` / API-key headers from the Auth tab,
+ * so the same request passed when sent once but failed authentication during a load test.
+ */
+export function httpRequestHeaders(req: HttpRequest): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const h of buildDefaultHeaders(req)) {
+    if (h.key) out[h.key] = h.value;
+  }
+  const hasContentType = Object.keys(out).some(
+    (k) => k.toLowerCase() === "content-type",
+  );
+  if (!hasContentType && req.bodyMode !== "none") {
+    const ct = implicitContentType(req);
+    if (ct) out["Content-Type"] = ct;
+  }
+  for (const h of buildAuthHeaders(req.auth)) {
+    if (h.key) out[h.key] = h.value;
+  }
+  for (const h of req.headers) {
+    if (h.enabled && h.key) out[h.key] = h.value;
+  }
+  return out;
 }
 
 /**
@@ -170,14 +226,22 @@ export function thresholdToExpr(t: ThresholdRule): string {
 export function buildLoadYaml(
   cfg: LoadTestConfig,
   req: HttpRequest | undefined,
+  /** Structural URL with `{{var}}` / `{{$...}}` placeholders kept (engine interpolates per request) */
   resolvedUrl: string,
+  /** Effective headers (`httpRequestHeaders`); values may still contain placeholders */
   resolvedHeaders: Record<string, string>,
+  /** Body template with placeholders kept (engine interpolates per request) */
   resolvedBody: string,
   /** Script library table: used to expand references into concrete actions (self-contained export) */
   library?: ActionTemplate[],
+  /**
+   * Plan variables (global + active environment variables and secrets). Injected as the top-level `variables:`
+   * so pre-request scripts can read them via `pm.environment.get` / `pm.secret.get`, exactly like a one-off send.
+   */
+  envVars?: Record<string, string>,
 ): string {
   const headersYaml = Object.entries(resolvedHeaders)
-    .map(([k, v]) => `            ${k}: "${v.replace(/"/g, '\\"')}"`)
+    .map(([k, v]) => `            ${yqStr(k)}: ${yqStr(v)}`)
     .join("\n");
   const formatYaml =
     (req?.requestFormat
@@ -252,7 +316,7 @@ ${(cfg.stages ?? [])
   })();
 
   return `name: "Load Test"
-${thresholdsYaml}scenarios:
+${variablesBlock(envVars)}${thresholdsYaml}scenarios:
   - name: "${req?.name ?? cfg.requestId}"
     executor:
 ${executorYaml}
@@ -260,7 +324,7 @@ ${executorYaml}
       - type: request
         request:
           method: ${req?.method ?? "GET"}
-          url: "${resolvedUrl.replace(/"/g, '\\"')}"${formatYaml}${headersBlock}${bodyYaml}${scriptYaml}`;
+          url: ${yqStr(resolvedUrl)}${formatYaml}${headersBlock}${bodyYaml}${scriptYaml}`;
 }
 
 /** Recursively convert scenario steps into YAML fragments tagged with a type */
@@ -327,13 +391,13 @@ export function stepToYaml(
       );
     }
 
+    // Effective headers (default + auth + user), matching a one-off send; values stay raw
+    // (`{{var}}` placeholders are interpolated per request by the engine against plan.variables).
+    const effectiveHeaders = Object.entries(httpRequestHeaders(req));
     const headersYaml =
-      req.headers.filter((h) => h.enabled && h.key).length > 0
-        ? req.headers
-            .filter((h) => h.enabled && h.key)
-            .map(
-              (h) => `${inner2}  ${h.key}: "${h.value.replace(/"/g, '\\"')}"`,
-            )
+      effectiveHeaders.length > 0
+        ? effectiveHeaders
+            .map(([k, v]) => `${inner2}  ${yq(k)}: ${yq(v)}`)
             .join("\n")
         : "";
     // Strip comments (JSON // and /* */, XML <!-- -->) before exporting scenario YAML, keeping only valid data;
@@ -638,15 +702,8 @@ export function buildScenarioYaml(
   const onError = opts?.onError === "continue" ? "continue" : "stop";
   // Variables are injected into the plan's top-level variables (environment variables + data set row variables, already merged by the caller),
   // and the engine interpolates them on every request (the scheduler injects plan.variables into FlowRunner)
-  const varsYaml = Object.entries(envVars)
-    .map(
-      ([k, v]) =>
-        `  ${JSON.stringify(k)}: "${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`,
-    )
-    .join("\n");
-  const variablesBlock = varsYaml ? `variables:\n${varsYaml}\n` : "";
   return `name: "${scenario.name.replace(/"/g, '\\"')}"
-${variablesBlock}scenarios:
+${variablesBlock(envVars)}scenarios:
   - name: "${scenario.name.replace(/"/g, '\\"')}"
     executor:
       type: sequential

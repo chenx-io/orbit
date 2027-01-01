@@ -76,19 +76,57 @@ pub fn resolve_request_url(req: &HttpRequest) -> String {
     format!("{url}{sep}{qs}")
 }
 
-/// Enabled request headers, plus auth headers injected per the `auth` config (aligned with the frontend send behavior).
+/// Effective headers for an HTTP request, aligned with the frontend one-off send
+/// (`lib/request.ts` `buildDefaultHeaders` + `buildAuthHeaders` and `lib/requestTemplate.ts` header merge):
+/// defaults -> auth -> user headers (a later group overrides an earlier one on the same name), and
+/// Content-Type derived from the body mode unless the user configured one explicitly.
 pub fn resolve_request_headers(req: &HttpRequest) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
-    for h in req
-        .headers
+    // Default headers (same values the frontend adds)
+    out.insert("Accept".into(), "*/*".into());
+    out.insert("User-Agent".into(), "Orbit/1.0".into());
+    out.insert("Connection".into(), "keep-alive".into());
+    out.insert("Cache-Control".into(), "no-cache".into());
+    // Enabled cookies assemble into a Cookie header
+    let cookie = req
+        .cookies
         .iter()
-        .filter(|h| h.enabled && !h.key.is_empty())
-    {
-        out.insert(h.key.clone(), h.value.clone());
+        .filter(|c| c.enabled && !c.name.is_empty())
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !cookie.is_empty() {
+        out.insert("Cookie".into(), cookie);
     }
+    // Content-Type implied by the body mode (mirrors the engine's `finalize_body` / frontend `implicitContentType`)
+    match req.body_mode {
+        BodyMode::Json => {
+            out.insert("Content-Type".into(), "application/json".into());
+        }
+        BodyMode::Xml => {
+            out.insert("Content-Type".into(), "application/xml".into());
+        }
+        BodyMode::XWwwFormUrlencoded => {
+            out.insert(
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            );
+        }
+        BodyMode::Raw => {
+            let ct = if req.content_type.trim().is_empty() {
+                "text/plain".to_string()
+            } else {
+                req.content_type.clone()
+            };
+            out.insert("Content-Type".into(), ct);
+        }
+        // none / form-data (multipart boundary is assembled at send time) / binary: no static Content-Type
+        _ => {}
+    }
+    // Auth headers from the Auth tab config (same rules as the frontend `buildAuthHeaders`)
     let auth = &req.auth;
     match auth.r#type.as_str() {
-        "bearer" => {
+        "bearer" | "oauth2" => {
             if let Some(token) = auth.token.as_deref().filter(|t| !t.is_empty()) {
                 out.insert("Authorization".into(), format!("Bearer {token}"));
             }
@@ -103,7 +141,8 @@ pub fn resolve_request_headers(req: &HttpRequest) -> HashMap<String, String> {
                 );
             }
         }
-        "api-key" => {
+        // The data model uses `apikey`; `api-key` is accepted as a legacy alias
+        "apikey" | "api-key" => {
             let key = auth.key.clone().unwrap_or_default();
             let value = auth.value.clone().unwrap_or_default();
             if !key.is_empty() && auth.add_to.as_deref() != Some("query") {
@@ -112,9 +151,9 @@ pub fn resolve_request_headers(req: &HttpRequest) -> HashMap<String, String> {
         }
         _ => {}
     }
-    if !req.content_type.trim().is_empty() && req.body_mode != BodyMode::None {
-        out.entry("Content-Type".to_string())
-            .or_insert_with(|| req.content_type.clone());
+    // User-configured headers last: they win over defaults and auth headers, exactly like the one-off send
+    for h in req.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
+        out.insert(h.key.clone(), h.value.clone());
     }
     out
 }
@@ -222,6 +261,7 @@ pub fn request_node(req: &HttpRequest) -> Value {
 pub fn step_node(
     step: &ScenarioStep,
     requests: &HashMap<String, ApiRequest>,
+    library: &[orbit_config::ActionTemplate],
 ) -> Result<Option<Value>, String> {
     let (base_id, base_name, disabled) = match step {
         ScenarioStep::Request(s) => (&s.base.id, &s.base.name, s.base.disabled),
@@ -276,15 +316,20 @@ pub fn step_node(
             // Pre is a **single ordered list** (including the built-in interpolation node `{type: interpolate}`):
             // The previous "pre-interpolation actions" field is merged before the anchor; when the action list is non-empty the engine prefers it
             // and ignores the same-named legacy single-script field (`normalize_actions`).
-            let pre_actions = orbit_config::merge_pre_actions(
-                &http.pre_actions,
-                None,
-                &http.pre_resolve_actions,
-                None,
+            // Script-library references are expanded here (self-contained plan), same as the frontend YAML builders
+            let pre_actions = orbit_config::resolve_action_refs(
+                &orbit_config::merge_pre_actions(
+                    &http.pre_actions,
+                    None,
+                    &http.pre_resolve_actions,
+                    None,
+                ),
+                library,
             );
+            let post_actions = orbit_config::resolve_action_refs(&http.post_actions, library);
             for (field, actions) in [
                 ("pre_actions", &pre_actions),
-                ("post_actions", &http.post_actions),
+                ("post_actions", &post_actions),
             ] {
                 let enabled: Vec<&orbit_config::RequestAction> =
                     actions.iter().filter(|a| a.is_enabled()).collect();
@@ -300,7 +345,7 @@ pub fn step_node(
             }
         }
         ScenarioStep::Loop(s) => {
-            let children = collect_children(&s.children, requests)?;
+            let children = collect_children(&s.children, requests, library)?;
             node["type"] = json!("loop");
             node["count"] = json!(s.count.max(1));
             node["steps"] = Value::Array(children);
@@ -312,8 +357,8 @@ pub fn step_node(
             } else {
                 &s.expr
             });
-            node["then"] = Value::Array(collect_children(&s.children, requests)?);
-            let else_children = collect_children(&s.else_children, requests)?;
+            node["then"] = Value::Array(collect_children(&s.children, requests, library)?);
+            let else_children = collect_children(&s.else_children, requests, library)?;
             if !else_children.is_empty() {
                 node["else"] = Value::Array(else_children);
             }
@@ -324,7 +369,7 @@ pub fn step_node(
         }
         ScenarioStep::Group(s) => {
             node["type"] = json!("group");
-            node["steps"] = Value::Array(collect_children(&s.children, requests)?);
+            node["steps"] = Value::Array(collect_children(&s.children, requests, library)?);
         }
         ScenarioStep::Setvar(s) => {
             node["type"] = json!("setvar");
@@ -338,10 +383,11 @@ pub fn step_node(
 fn collect_children(
     steps: &[ScenarioStep],
     requests: &HashMap<String, ApiRequest>,
+    library: &[orbit_config::ActionTemplate],
 ) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for s in steps {
-        if let Some(node) = step_node(s, requests)? {
+        if let Some(node) = step_node(s, requests, library)? {
             out.push(node);
         }
     }
@@ -486,12 +532,14 @@ pub fn build_scenario_plan_yaml(
     scenario: &Scenario,
     requests: &HashMap<String, ApiRequest>,
     extra_vars: &HashMap<String, String>,
+    library: &[orbit_config::ActionTemplate],
 ) -> Result<String, String> {
     build_scenario_plan_yaml_with_iterations(
         scenario,
         requests,
         extra_vars,
         scenario.iterations.unwrap_or(1).max(1),
+        library,
     )
 }
 
@@ -502,10 +550,11 @@ pub fn build_scenario_plan_yaml_with_iterations(
     requests: &HashMap<String, ApiRequest>,
     extra_vars: &HashMap<String, String>,
     iterations: u32,
+    library: &[orbit_config::ActionTemplate],
 ) -> Result<String, String> {
     let mut steps = Vec::new();
     for s in &scenario.steps {
-        if let Some(node) = step_node(s, requests)? {
+        if let Some(node) = step_node(s, requests, library)? {
             steps.push(node);
         }
     }
@@ -881,10 +930,16 @@ pub fn normalize_load_model(args: &Value) -> Result<(LoadModel, Value), String> 
 ///
 /// `thresholds` are engine expressions (already normalized by [`normalize_thresholds`]); they become the plan's top-level
 /// `thresholds` so the runner evaluates them at the end of the run.
+///
+/// `extra_vars` become the plan's top-level `variables` (global + active environment variables and secrets):
+/// pre-request scripts read them via `pm.environment.get` / `pm.secret.get`, exactly like `run_request`.
+/// `library` expands script-library references inside the request's pre/post action lists (mirrors the frontend YAML).
 pub fn build_load_plan_yaml(
     request: &HttpRequest,
     model: &LoadModel,
     thresholds: &[String],
+    extra_vars: &HashMap<String, String>,
+    library: &[orbit_config::ActionTemplate],
 ) -> Result<String, String> {
     let executor = match model {
         LoadModel::ConstantVus {
@@ -939,14 +994,56 @@ pub fn build_load_plan_yaml(
             "pre_allocated_vus": pre_allocated_vus,
         }),
     };
+    // Pre/post actions: same conversion as automation scenario steps (pre = one ordered list incl. the built-in
+    // interpolation node). Without them an auth/signing pre-script never ran on load-test traffic, while the same
+    // request sent once (run_request) ran it and passed.
+    let mut step = json!({ "type": "request", "request": request_node(request) });
+    // Legacy single-script fields (normalized by the engine when the action list is empty), same as scenario steps
+    if let Some(script) = request
+        .prereq_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        step["pre_script"] = json!(script);
+    }
+    if let Some(script) = request
+        .postreq_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        step["post_script"] = json!(script);
+    }
+    let pre_actions = orbit_config::resolve_action_refs(
+        &orbit_config::merge_pre_actions(
+            &request.pre_actions,
+            None,
+            &request.pre_resolve_actions,
+            None,
+        ),
+        library,
+    );
+    let post_actions = orbit_config::resolve_action_refs(&request.post_actions, library);
+    for (field, actions) in [
+        ("pre_actions", &pre_actions),
+        ("post_actions", &post_actions),
+    ] {
+        let enabled: Vec<&orbit_config::RequestAction> =
+            actions.iter().filter(|a| a.is_enabled()).collect();
+        if !enabled.is_empty() {
+            step[field] = serde_json::to_value(enabled).unwrap_or(Value::Null);
+        }
+    }
     let mut plan = json!({
         "name": "AI Load Test",
         "scenarios": [{
             "name": if request.name.is_empty() { "request" } else { &request.name },
             "executor": executor,
-            "steps": [{ "type": "request", "request": request_node(request) }],
+            "steps": [step],
         }]
     });
+    if !extra_vars.is_empty() {
+        plan["variables"] = serde_json::to_value(extra_vars).unwrap_or(Value::Null);
+    }
     if !thresholds.is_empty() {
         plan["thresholds"] = json!(thresholds);
     }
@@ -1004,6 +1101,54 @@ mod tests {
             "placeholder should not be encoded: {url}"
         );
         assert!(url.contains("q=hello%20world"), "{url}");
+    }
+
+    #[test]
+    fn headers_match_the_one_off_send_rules() {
+        // Defaults, Content-Type by body mode, auth, then user headers (user wins), plus Cookie from enabled cookies
+        let mut req = http_req();
+        req.cookies = vec![orbit_data::model::CookieItem {
+            id: "c1".into(),
+            name: "sid".into(),
+            value: "abc".into(),
+            domain: "".into(),
+            path: "/".into(),
+            enabled: true,
+        }];
+        let h = resolve_request_headers(&req);
+        assert_eq!(h.get("Accept").map(String::as_str), Some("*/*"));
+        assert_eq!(h.get("User-Agent").map(String::as_str), Some("Orbit/1.0"));
+        assert_eq!(h.get("Cookie").map(String::as_str), Some("sid=abc"));
+        assert_eq!(h.get("Content-Type").map(String::as_str), Some("application/json"));
+        assert_eq!(
+            h.get("Authorization").map(String::as_str),
+            Some("Bearer {{token}}")
+        );
+        // An explicit user Authorization header overrides the Auth tab (same order as the one-off template)
+        req.headers.push(kv("Authorization", "Custom x"));
+        assert_eq!(
+            resolve_request_headers(&req).get("Authorization").map(String::as_str),
+            Some("Custom x")
+        );
+        // The data model spelling `apikey` (with addTo header) is honored
+        let mut apikey = http_req();
+        apikey.auth = orbit_data::model::AuthConfig {
+            r#type: "apikey".into(),
+            key: Some("X-Key".into()),
+            value: Some("secret".into()),
+            add_to: None,
+            ..Default::default()
+        };
+        let h = resolve_request_headers(&apikey);
+        assert_eq!(h.get("X-Key").map(String::as_str), Some("secret"));
+        // Raw mode derives text/plain when no contentType is set
+        let mut raw = http_req();
+        raw.body_mode = BodyMode::Raw;
+        raw.content_type = String::new();
+        assert_eq!(
+            resolve_request_headers(&raw).get("Content-Type").map(String::as_str),
+            Some("text/plain")
+        );
     }
 
     #[test]
@@ -1102,6 +1247,7 @@ mod tests {
             &scenario,
             &reqs,
             &HashMap::from([("user".to_string(), "admin".to_string())]),
+            &[],
         )
         .unwrap();
         let plan = orbit_config::from_str(&yaml)
@@ -1157,7 +1303,7 @@ mod tests {
             on_error: None,
             record_request_details: None,
         };
-        let err = build_scenario_plan_yaml(&scenario, &reqs, &HashMap::new()).unwrap_err();
+        let err = build_scenario_plan_yaml(&scenario, &reqs, &HashMap::new(), &[]).unwrap_err();
         assert!(err.contains("Automation module"), "{err}");
     }
 
@@ -1189,7 +1335,7 @@ mod tests {
             on_error: None,
             record_request_details: None,
         };
-        assert!(build_scenario_plan_yaml(&scenario, &reqs, &HashMap::new()).is_err());
+        assert!(build_scenario_plan_yaml(&scenario, &reqs, &HashMap::new(), &[]).is_err());
     }
 
     #[test]
@@ -1199,7 +1345,7 @@ mod tests {
             duration_secs: 30,
             ramp_up_secs: 5,
         };
-        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[], &HashMap::new(), &[]).unwrap();
         assert!(
             yaml.contains("{{token}}"),
             "placeholder must be preserved verbatim: {yaml}"
@@ -1253,7 +1399,7 @@ mod tests {
             duration_secs: 5,
             ramp_up_secs: 1,
         };
-        let yaml = build_load_plan_yaml(&http_req(), &model, &thresholds).unwrap();
+        let yaml = build_load_plan_yaml(&http_req(), &model, &thresholds, &HashMap::new(), &[]).unwrap();
         let plan = orbit_config::from_str(&yaml).expect("plan must parse");
         assert_eq!(plan.thresholds, thresholds);
     }
@@ -1313,9 +1459,45 @@ mod tests {
         assert_eq!(applied["vus"], json!(100));
         assert_eq!(applied["requestedVus"], json!(500));
         assert_eq!(applied["durationSec"], json!(20));
-        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[], &HashMap::new(), &[]).unwrap();
         let plan = orbit_config::from_str(&yaml).expect("ramping plan must parse");
         assert_eq!(plan.scenarios.len(), 1);
+    }
+
+    #[test]
+    fn load_plan_yaml_carries_variables_and_pre_actions() {
+        let mut req = http_req();
+        req.prereq_script = None;
+        req.pre_actions = vec![
+            orbit_config::RequestAction::Interpolate,
+            orbit_config::RequestAction::from_script(
+                "pm.request.headers.upsert({key:'sign', value: pm.secret.get('SECRET')});",
+            ),
+        ];
+        let vars = HashMap::from([("SECRET".to_string(), "s3cr3t".to_string())]);
+        let (model, _) = normalize_load_model(&json!({ "vus": 2, "durationSec": 3 })).unwrap();
+        let yaml = build_load_plan_yaml(&req, &model, &[], &vars, &[]).unwrap();
+        let plan = orbit_config::from_str(&yaml).expect("plan with actions must parse");
+        assert_eq!(
+            plan.variables.get("SECRET").map(String::as_str),
+            Some("s3cr3t")
+        );
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        let step = &plan_json["scenarios"][0]["steps"][0];
+        let actions = step["pre_actions"].as_array().expect("pre_actions kept");
+        assert!(
+            actions.iter().any(|a| a["type"] == "script"),
+            "signing script missing from the load plan: {step}"
+        );
+        // Legacy single-script field is still forwarded when the action list is absent
+        let legacy = http_req();
+        let yaml = build_load_plan_yaml(&legacy, &model, &[], &vars, &[]).unwrap();
+        let plan = orbit_config::from_str(&yaml).expect("legacy pre_script must parse");
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            plan_json["scenarios"][0]["steps"][0]["pre_script"],
+            json!("pm.environment.set('a','1')")
+        );
     }
 
     #[test]
@@ -1347,7 +1529,7 @@ mod tests {
         assert_eq!(applied["requestedRate"], json!(9999));
         assert_eq!(applied["vus"], json!(crate::commands::ai_host::MAX_AI_VUS));
         assert_eq!(applied["clamped"], json!(true));
-        let yaml = build_load_plan_yaml(&http_req(), &model, &[]).unwrap();
+        let yaml = build_load_plan_yaml(&http_req(), &model, &[], &HashMap::new(), &[]).unwrap();
         let plan = orbit_config::from_str(&yaml).expect("arrival plan must parse");
         assert_eq!(plan.scenarios.len(), 1);
     }

@@ -8,7 +8,7 @@ import type {
   SavedReport,
 } from "@/data/types";
 import { t, tFormat } from "@/lib/localeDict";
-import { buildRequestUrl, resolveTemplate } from "@/lib/resolve";
+import { buildRequestUrlRaw } from "@/lib/resolve";
 import { getActiveBody, stripBodyComments } from "@/lib/requestBody";
 import {
   connectLoadTestStream,
@@ -26,7 +26,11 @@ import {
   type AgentMetricsSnapshot,
   type DistributedResult,
 } from "@/lib/bridge/distributed";
-import { buildLoadYaml, parseDuration } from "../utils/yaml";
+import {
+  buildLoadYaml,
+  httpRequestHeaders,
+  parseDuration,
+} from "../utils/yaml";
 import type { AppState } from "../types";
 import { isHttpRequest } from "@/data/types";
 
@@ -351,30 +355,28 @@ export const createLoadTestSlice: StateCreator<
     // them on every request — every load-test request gets fresh data
     const env = get().environments.find((e) => e.id === get().activeEnvId);
     const vars: Record<string, string> = {
+      // Global secrets are merged into the variable snapshot (lowest priority): usable by {{secret}} templates
+      // and readable from scripts via pm.environment.get / pm.secret.get — matching a one-off request send.
+      ...(get().globalSecrets ?? {}),
       ...get().globalVariables,
       ...(env?.variables ?? {}),
+      ...(env?.secrets ?? {}),
     };
-    const resolvedUrl = req
-      ? await buildRequestUrl(req, vars, get().locale, true)
-      : "";
-    const headersRecord: Record<string, string> = {};
-    for (const h of req?.headers ?? []) {
-      if (h.enabled && h.key)
-        headersRecord[h.key] = await resolveTemplate(
-          h.value,
-          vars,
-          get().locale,
-          true,
-        );
-    }
+    // Same request semantics as a one-off send / automation scenario: keep URL, header values and body as
+    // **un-resolved templates** (`{{var}}` / `{{$...}}` stay verbatim) and let the engine interpolate them per
+    // request against the plan variables. Resolving here would (a) break placeholders written by
+    // pre-interpolation scripts and (b) diverge from the one-off path.
+    const resolvedUrl = req ? buildRequestUrlRaw(req) : "";
+    // Effective headers (defaults incl. Content-Type + auth headers + user headers), mirroring a one-off send.
+    // Values stay raw; the engine interpolates `{{var}}` per request.
+    const headersRecord: Record<string, string> = req
+      ? httpRequestHeaders(req)
+      : {};
     // Use the body matching the current bodyMode (the bodyByMode slot) to match what the request manager saved;
     // avoid falling back to the stale imported `req.body`. Comments (JSON // and /* */, XML <!-- -->) are stripped before sending.
     const activeBody = req ? getActiveBody(req) : "";
-    const strippedBody = activeBody
+    const resolvedBody = activeBody
       ? stripBodyComments(activeBody, req?.bodyMode ?? "json")
-      : "";
-    const resolvedBody = strippedBody
-      ? await resolveTemplate(strippedBody, vars, get().locale, true)
       : "";
 
     // Build the YAML config
@@ -386,10 +388,15 @@ export const createLoadTestSlice: StateCreator<
       resolvedBody,
       // Script library table: references in the load-test YAML are expanded into concrete actions (self-contained file)
       get().actionTemplates,
+      // Plan variables so pre-request scripts can read environment variables and secrets (pm.environment.get / pm.secret.get)
+      vars,
     );
 
-    // Debug: print the YAML sent to the backend (visible in the browser/Tauri console)
-    console.log("[startLoadTest] YAML to send:", yaml);
+    // Debug: print the YAML sent to the backend (variables may contain secrets — redact that block in the console)
+    console.log(
+      "[startLoadTest] YAML to send:",
+      yaml.replace(/\nvariables:\n(?:  .*\n)+/, "\nvariables: <redacted>\n"),
+    );
     console.log("[startLoadTest] vus=", cfg.vus, "duration=", cfg.duration);
     console.log("[startLoadTest] resolvedUrl=", resolvedUrl);
     console.log("[startLoadTest] isTauri=", isTauri());

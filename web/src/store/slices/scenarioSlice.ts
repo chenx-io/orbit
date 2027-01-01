@@ -569,7 +569,8 @@ export const createScenarioSlice: StateCreator<
       const s = get();
       const plan = buildCasePlan(sc, {
         environments: s.environments,
-        globalVariables: s.globalVariables,
+        // Global secrets are the lowest priority, same as a one-off send (readable by scripts via pm.secret.get)
+        globalVariables: { ...(s.globalSecrets ?? {}), ...s.globalVariables },
         dataSets: s.scenarioDataSets,
         forcedEnvId,
       });
